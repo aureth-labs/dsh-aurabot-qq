@@ -4,7 +4,7 @@ import { pickAutoReply, pickDirectRequester, sameNameNote } from '../src/chat/gr
 
 const msg = (uid, mid, direct = false, nick = '小明') => ({ uid, mid, direct, nick })
 
-test('只有一个人说话且 @ 了她：自动引用并 @', () => {
+test('只有一个人说话且 @ 了她：选出可自动指向的消息', () => {
   assert.deepEqual(pickAutoReply([msg('1', 'a'), msg('1', 'b', true)]), { mid: 'b', uid: '1' })
 })
 

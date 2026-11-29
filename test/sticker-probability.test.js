@@ -48,7 +48,7 @@ for (const chat of ['private:1', 'group:2']) test(`${chat}：0% 去掉所有标�
   assert.equal(s.draws(), 1)
   if (chat.startsWith('group:')) {
     assert.ok(s.segments().some(x => x.type === 'reply' && String(x.data.id) === '9'))
-    assert.ok(s.segments().some(x => x.type === 'at' && String(x.data.qq) === '3'))
+    assert.ok(!s.segments().some(x => x.type === 'at' && String(x.data.qq) === '3'), '默认只引用')
   }
 })
 

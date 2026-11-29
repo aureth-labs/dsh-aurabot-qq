@@ -79,9 +79,9 @@ test('prompt reference snapshots and actual delivery use the same targets across
   }
   assert.deepEqual(snapshots.map(s => String(s.replyRefs[1].mid)), ['-31', '-32', '-33'])
   assert.deepEqual(sent.map(s => s.message.find(x => x.type === 'reply')?.data.id), ['-31', '-32', '-33'])
-  assert.deepEqual(sent.map(s => s.message.find(x => x.type === 'at')?.data.qq), ['10000001', '10000001', '10000001'])
+  assert.deepEqual(sent.map(s => s.message.find(x => x.type === 'at')?.data.qq), [undefined, undefined, undefined])
   assert.deepEqual(hub.replyTargets(parseReply('<reply:1>短稿').items, { refs: snapshots[0].replyRefs, autoReply: snapshots[0].autoReply }),
-    [{ replyId: '-31', userId: '10000001', sourceUserId: '10000001', unresolvedReply: undefined }])
+    [{ replyId: '-31', userId: undefined, sourceUserId: '10000001', unresolvedReply: undefined }])
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(errors, [])
 })

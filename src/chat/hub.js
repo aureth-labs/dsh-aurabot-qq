@@ -2093,7 +2093,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     })), { ...cleaningFor(chatId), allowPromptEcho: false, onPromptDecision: (allow) => { outputScope.getStore().allowPromptEcho = allow } })
       .map((seg) => seg.type === 'text' ? { ...seg.item, value: seg.data.text } : seg.item)
     if (!items.length) return silenceTurn(chatId, stickersFiltered ? '本轮表情被概率过滤，没有消息可发' : '回复清理后为空，没有消息可发')
-    // 一段只有一个人明确 @ / 引用她时，第一条回复引用并 @ 那个人；多人同时叫她不猜。
+    // 一段只有一个人明确叫她时，按设置为第一条回复补引用/@；多人同时叫她不猜。
     // 模型明确选了引用编号时尊重它，不再自动引用另一条。
     const refs = inGroup ? groupRefs.get(chatId.slice(6)) || {} : {}
     const targets = replyTargets(items, { refs, autoReply: opts.autoReply })
@@ -4463,7 +4463,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
 
   // Shared with modules that inspect an edited reply before delivery.
   function replyTargets(items, options = {}) {
-    return resolveReplyTargets(items, { ...options, canSendSticker: value =>
+    return resolveReplyTargets(items, { ...options, autoReplyStyle: getConfig().group?.autoReplyStyle ?? 'quote', canSendSticker: value =>
       getConfig().stickers.enabled && Boolean(value && typeof value === 'object' ? value : stickers.match(value)) })
   }
 
