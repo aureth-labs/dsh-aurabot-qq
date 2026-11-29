@@ -828,8 +828,21 @@ function joinVoiceBubbles(text) {
 }
 
 /** 解析一轮回复；在拆气泡/语音前清洗，避免协议里的竖线被误作气泡分隔符。 */
+// Repair repeated prose paragraph terminators only; never treat ordinary || expressions as bubbles.
+function normalizeReplyMarkup(text) {
+  const code = [...codeRanges(text), ...[...text.matchAll(/`[^`]*`/g)].map(m => ({start:m.index,end:m.index+m[0].length}))]
+  const breaks = [...text.matchAll(/(?<=[。！？：；!?;])\|\|(?=[ \t]*\r?\n)/g)]
+    .filter(m => !insideCode(code, m.index, m.index + 2))
+  const positions = new Set(breaks.length >= 2 ? breaks.map(m => m.index) : [])
+  text = text.replace(/\|\|/g, (tag, offset) => positions.has(offset) ? '|||' : tag)
+  const protectedCode = codeRanges(text)
+  // Bare paired img tags around prose are not an image attachment.
+  return text.replace(/<img>([^<>]+)<\/img>/g, (all, body, offset) =>
+    insideCode(protectedCode, offset, offset + all.length) ? all : body)
+}
+
 export function parseReply(text, options) {
-  const original = String(text || '')
+  const original = normalizeReplyMarkup(String(text || ''))
   const quotedCode = codeRanges(original)
   // Repair a model's missing '<' only at a bubble/line prefix; preserve code examples.
   const repaired = original.replace(/(^|\n|\|{3,})([ \t]*)\/reply:\s*(\d+)\s*>/gi, (tag, boundary, space, id, offset) =>

@@ -33,7 +33,7 @@ function pngOf(bytes, salt = 0) {
 const segOf = (buf) => ({ type: 'image', data: { file: 'base64://' + buf.toString('base64'), sub_type: 1 } })
 
 /** 只搭表情模块要用的那点 api：工具、路由、配置、日志。 */
-function fixture({ recent = [], uploadBytes = 0 } = {}) {
+function fixture({ recent = [], uploadBytes = 0, referenceImage } = {}) {
   const cfg = {
     ownerQQ: OWNER,
     dryRun: true,
@@ -46,6 +46,7 @@ function fixture({ recent = [], uploadBytes = 0 } = {}) {
       hub: {
         turnSendersAllOwner: () => true,
         recentMedia: () => recent,
+        referenceImage,
         stickerOf: () => recent[0]?.seg || null,
         sendSticker: async () => true,
       },
@@ -117,4 +118,34 @@ test('formatBytes 说人话', () => {
   assert.equal(formatBytes(10348072), '9.9MB')
   assert.equal(formatBytes(5 * 1024 * 1024), '5.0MB')
   assert.equal(formatBytes(900), '900B')
+})
+
+
+test('save binds an explicit image instead of an older owner image; missing references never fall back', async () => {
+  const selected = pngOf(100, 61), seen = []
+  const f = fixture({recent:[{userId:OWNER,seg:segOf(pngOf(100, 62))}], referenceImage:async (chat,source,opts) => {
+    seen.push({chat,source,opts})
+    if(source==='msg:999:1') throw Error('指定图片已过期')
+    return selected
+  }})
+  const save=f.tool('qq_save_sticker')
+  assert.equal((await save.execute({image:'msg:123:1',name:'指定表情'})).ok,true)
+  assert.equal(seen[0].source,'msg:123:1')
+  assert.equal(seen[0].opts.maxBytes,MAX_STICKER_BYTES)
+  const first=f.store.library().items.find(i=>i.name==='指定表情')
+  assert.ok(first)
+  assert.equal((await save.execute({image:'msg:123:1',name:'重新备注'})).ok,true)
+  assert.equal(f.store.library().items.find(i=>i.md5===first.md5).name,'重新备注')
+  const size=f.store.library().items.length
+  assert.equal((await save.execute({image:'msg:999:1'})).ok,false)
+  assert.equal((await save.execute({image:'https://example.org/x.png'})).ok,false)
+  assert.equal((await save.execute({image:'msg:123:1',painting:'#1'})).ok,false)
+  assert.equal(f.store.library().items.length,size)
+})
+
+test('default save selects the newest chat image instead of preferring an older owner image', async () => {
+  const f=fixture({recent:[{userId:OWNER,seg:segOf(pngOf(103,71))},{userId:'20000002',seg:segOf(pngOf(104,72))}]})
+  const r=await f.tool('qq_save_sticker').execute({name:'最新图片'})
+  assert.equal(r.ok,true)
+  assert.equal(f.store.library().items.find(i=>i.name==='最新图片').bytes,104)
 })
