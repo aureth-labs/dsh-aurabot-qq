@@ -2576,7 +2576,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
   }
 
   /** 生图复用收到的媒体段和引用缓存，不接受工具传来的路径、URL 或任意消息 ID。 */
-  async function referenceImage(chat, source = 'last') {
+  async function referenceImage(chat, source = 'last', { maxBytes = MAX_IMAGE_BYTES } = {}) {
     if (disposed) throw disposedError()
     let seg
     if (String(source).startsWith('msg:')) {
@@ -2592,7 +2592,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       seg = recentMediaOf(chat.chatId).at(-1)?.seg
     }
     if (!seg) throw new Error(source === 'quote' ? '当前聊天没有可用的引用图片，请引用带图的消息再试' : '当前聊天最近半小时没有收到图片，请先发一张图')
-    return segmentBytes(seg, onebot, { maxBytes: MAX_IMAGE_BYTES, allowLocal: false })
+    return segmentBytes(seg, onebot, { maxBytes, allowLocal: false })
   }
 
   async function repliedToBot(replyId, msg) {

@@ -15,3 +15,18 @@ test('语音后的普通文字仍保留；重复分隔符不影响引用归属',
   assert.deepEqual(parseReply('<voice>你好</voice>||||补充说明').items,[{kind:'voice',value:'你好'},{kind:'text',value:'补充说明'}])
   assert.deepEqual(parseReply('<reply:2><voice>你好</voice>||||<voice>再见</voice>').items,[{kind:'voice',value:'你好',replyTo:'2'},{kind:'voice',value:'再见'}])
 })
+
+
+test('repeated sentence-final double pipes recover prose bubbles, but code and operators stay literal', () => {
+  const items=parseReply('可以呀：||\n第一段内容。||\n第二段内容。').items
+  assert.deepEqual(items.map(i=>i.value),['可以呀：','第一段内容。','第二段内容。'])
+  for(const source of ['a || b','a ||\nb','只有一次。||\n仍保留','```js\n甲。||\n乙。||\n```','`甲。||\n乙。||\n`']) {
+    assert.ok(parseReply(source).items.map(i=>i.value).join('\n').includes('||'),source)
+  }
+})
+
+test('bare img prose wrapper is cleaned, while literal code and actual image attachments survive', () => {
+  assert.deepEqual(parseReply('<img>戳回去一下</img>').items,[{kind:'text',value:'戳回去一下'}])
+  assert.ok(parseReply('`<img>文字</img>`').items.map(i=>i.value).join('').includes('<img>'))
+  assert.deepEqual(parseReply('![图](https://example.org/a.jpg)').items,[{kind:'image',value:'https://example.org/a.jpg'}])
+})

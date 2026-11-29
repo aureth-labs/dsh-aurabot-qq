@@ -145,14 +145,16 @@ export default {
       // 传 painting（画作编号）时存的是她自己刚画的那张
       tools.push(defineTool({
         name: 'qq_save_sticker',
-        description: '把这个聊天里刚发来的那张表情包 / 图片收进你的表情库（同时收藏到 QQ）。主人说「存一下这个表情」「导入这个表情」「收藏这张」时用。传 painting（画作编号，如 #1）时，存的是你自己刚画的那张图。name 是不超过 12 个字的备注，可以不填（会自动看图起名）。',
+        description: '把当前聊天中的指定表情包 / 图片收进表情库。image 填目标图旁的 msg:消息编号:图片序号；有编号时必须传，不能按发送者猜图。不填时只取当前聊天最新图片。主人说「存一下这个表情」「导入这个表情」「收藏这张」时用。传 painting（画作编号，如 #1）时，存的是你自己刚画的那张图。name 是不超过 12 个字的备注，可以不填（会自动看图起名）。',
         properties: {
           name: str('备注（≤12 字，可不填）'),
           tags: { type: 'array', items: { type: 'string' }, description: '标签，如 开心/委屈（可不填）' },
+          image: str('目标图片编号，如 msg:123:1；与 painting 二选一'),
           painting: str('画作编号（如 #1）：存你自己刚画的图时填'),
         },
-        execute: async ({ name, tags, painting }) => {
+        execute: async ({ name, tags, painting, image }) => {
           if (!hub.turnSendersAllOwner(sessionId)) return { ok: false, message: '只有主人能让我存表情' }
+          if (image && painting) return { ok: false, message: 'image 和 painting 只能选一个，请指定要收藏的原图' }
           let buf
           if (painting) {
             const p = resolvePainting(current, painting)
@@ -163,21 +165,22 @@ export default {
               return { ok: false, message: '这张画的文件读不到了：' + error.message }
             }
           } else {
-            const media = hub.recentMedia(current)
-            // 优先主人自己发的，其次这个聊天里最近的
-            const pick = media.filter((x) => x.userId === String(api.config().ownerQQ)).at(-1) || media.at(-1)
-            if (!pick) return { ok: false, message: '最近半小时这个聊天里没有人发表情或图片，先把那张发过来' }
-            // 下载失败要说清是哪一步、多大：以前这里没 try，异常直接冒到工具层，
-            // 模型只看到三个字「太大了」，只能让主人换一张反复试（#332）
             try {
-              buf = await segmentBytes(pick.seg, api.core.onebot, { maxBytes: MAX_STICKER_BYTES })
-            } catch (error) {
-              return { ok: false, message: '这张表情下载失败了：' + error.message }
-            }
+              if (image && !/^msg:-?[1-9]\d*:[1-9]\d*$/.test(image)) return { ok: false, message: 'image 请填写目标图片旁的 msg 编号，不接受路径或网址' }
+              if (image) buf = await hub.referenceImage(chat, image, { maxBytes: MAX_STICKER_BYTES })
+              else {
+                const pick = hub.recentMedia(current).at(-1)
+                if (!pick) return { ok: false, message: '最近半小时这个聊天里没有人发表情或图片，先把那张发过来' }
+                buf = await segmentBytes(pick.seg, api.core.onebot, { maxBytes: MAX_STICKER_BYTES })
+              }
+            } catch (error) { return { ok: false, message: '这张图片读取或下载失败：' + error.message } }
           }
           const r = await store.addFromBuffer(buf, { name: String(name || '').slice(0, 12), tags: Array.isArray(tags) ? tags.slice(0, 3) : [], from: 'tool' })
           if (!r.ok) return { ok: false, message: r.reason || '没存成' }
-          if (r.existed) return { ok: true, message: `库里已经有这张了（叫「${r.item.name || '未命名'}」）` }
+          if (r.existed) {
+            if (name || tags?.length) await store.rename(r.item.md5, name || undefined, tags?.length ? tags : undefined)
+            return { ok: true, message: `库里已有这张${name ? `，已备注为「${String(name).slice(0,12)}」` : `（叫「${r.item.name || '未命名'}」）`}` }
+          }
           return { ok: true, message: `存好了${r.item.name ? '「' + r.item.name + '」' : ''}` }
         },
       }))
