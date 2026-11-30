@@ -215,7 +215,7 @@ export async function fetchImage(src, o = {}) {
       if (done) break
       total += value.length
       if (total > maxBytes) {
-        try { reader.cancel() } catch (e) {}
+        try { reader.cancel() } catch (e) { /* 流已经关了：取消是多余动作 */ }
         throw tooLarge(total, maxBytes)
       }
       chunks.push(Buffer.from(value))

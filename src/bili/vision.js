@@ -59,7 +59,7 @@ export function grabFrame(ffmpeg, url, at, { width = 512, timeoutMs = 15000, max
     }
     const out = []
     let bytes = 0
-    const stop = () => { try { proc.kill() } catch (error) {} finish(null) }
+    const stop = () => { try { proc.kill() } catch (error) { /* 进程已经退了 */ } finish(null) }
     timer = setTimeout(stop, timeoutMs)
     proc.stdout.on('data', (d) => {
       if (settled) return

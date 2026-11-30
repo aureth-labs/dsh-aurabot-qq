@@ -23,7 +23,7 @@ export function createLogger({ dsh, retainDays = 14 } = {}) {
         const p = join(dir(), name)
         if (now - statSync(p).mtimeMs > retainDays * 86400_000) unlinkSync(p)
       }
-    } catch (error) {}
+    } catch (error) { /* 清理旧日志失败无所谓：下次启动再清 */ }
   }
 
   function write(level, area, message) {
@@ -37,13 +37,13 @@ export function createLogger({ dsh, retainDays = 14 } = {}) {
     if (ring.length > RING) ring.shift()
     try {
       appendFileSync(join(dir(), `aurabot-${day}.log`), `${day} ${time} [${level}] [${area}] ${text}\n`, 'utf8')
-    } catch (error) {}
+    } catch (error) { /* 落盘失败还有内存里的 ring 兜着：面板照样能看 */ }
     try {
       const fn = level === 'error' ? dsh?.logger?.error : level === 'warn' ? dsh?.logger?.warn : dsh?.logger?.info
       if (level !== 'debug') fn?.call(dsh.logger, `aurabot[${area}]: ${text}`)
-    } catch (error) {}
+    } catch (error) { /* 转给 DSH 日志失败：本地已经写了一行，不重复记 */ }
     for (const l of listeners) {
-      try { l(entry) } catch (error) {}
+      try { l(entry) } catch (error) { /* 日志自己写吐了，不能反过来把主流程带崩 */ }
     }
     cleanup()
     return entry

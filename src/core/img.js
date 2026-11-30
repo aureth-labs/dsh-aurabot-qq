@@ -17,7 +17,8 @@ export function findFfmpeg(configured = '', { pathEnv = process.env.PATH || '', 
   for (const d of String(pathEnv).split(sep)) if (d && d.trim()) cands.push(join(d.trim(), EXE))
   if (process.platform === 'win32') cands.push('C:\\ffmpeg\\bin\\ffmpeg.exe', 'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe')
   else cands.push('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg')
-  for (const c of cands) { try { if (exists(c)) return c } catch (error) {} }
+  // 一路试候选路径：exists 探测失败就当这个候选不存在
+  for (const c of cands) { try { if (exists(c)) return c } catch (error) { /* 见上 */ } }
   return ''
 }
 
@@ -33,7 +34,7 @@ export async function findSharp({ resourcesPath = process.resourcesPath, importe
   try {
     const m = await importer('sharp')
     if (m) return m.default || m
-  } catch (error) {}
+  } catch (error) { /* 插件自己解析不到 sharp：往下找宿主自带的 */ }
   const cands = resourcesPath ? [
     join(resourcesPath, 'app.asar', 'dsh', 'node_modules', 'sharp', 'dist', 'index.mjs'),
     join(resourcesPath, 'dsh', 'node_modules', 'sharp', 'dist', 'index.mjs'),
@@ -44,7 +45,7 @@ export async function findSharp({ resourcesPath = process.resourcesPath, importe
     try {
       const m = await importer(pathToFileURL(file).href)
       if (m) return m.default || m
-    } catch (error) {}
+    } catch (error) { /* 这个候选也加载不了：换下一个；全不行返回 null 走 ffmpeg */ }
   }
   return null
 }
@@ -81,11 +82,12 @@ export function shrinkImage(buf, maxSide, ffmpeg, { timeoutMs = 30000 } = {}) {
       return finish(null)
     }
     const out = []
-    const timer = setTimeout(() => { try { proc.kill() } catch (error) {} ; finish(null) }, timeoutMs)
+    // 超时 / 进程已经自己退了：kill 失败正常，结果按失败处理
+    const timer = setTimeout(() => { try { proc.kill() } catch (error) { /* 已退 */ } ; finish(null) }, timeoutMs)
     proc.stdout.on('data', (d) => out.push(d))
     proc.stderr.on('data', () => {}) // 占位，别让管道堵住
     // ffmpeg 可能在输入写完前退出（坏图、路径不对等）；stdin 的异步错误不能让宿主进程崩溃。
-    proc.stdin.on('error', () => { clearTimeout(timer); try { proc.kill() } catch (error) {} ; finish(null) })
+    proc.stdin.on('error', () => { clearTimeout(timer); try { proc.kill() } catch (error) { /* 已退 */ } ; finish(null) })
     proc.on('error', () => { clearTimeout(timer); finish(null) })
     proc.on('close', () => { clearTimeout(timer); const b = Buffer.concat(out); finish(b.length ? b : null) })
     try { proc.stdin.end(buf) } catch (error) { finish(null) }

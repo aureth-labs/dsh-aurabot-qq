@@ -183,7 +183,7 @@ export function imageSize(buf) {
         i += 2 + len
       }
     }
-  } catch (error) {}
+  } catch (error) { /* 图片头不完整 / 不是能认的格式：当不知道尺寸（0x0），不影响收消息 */ }
   return { width: 0, height: 0 }
 }
 

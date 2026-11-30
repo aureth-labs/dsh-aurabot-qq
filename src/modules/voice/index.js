@@ -56,7 +56,7 @@ export default {
         try {
           const file = fileOf(await local.call('tts', { text }))
           if (file && existsSync(file)) return { file, engine: 'local' }
-        } catch (error) {}
+        } catch (error) { /* 本地 TTS 没合成出来：下面退回内置的 */ }
       }
       if (voice.engine === 'fish-free' && !voice.fishApiKey) {
         const fishApiKey = await fishPrimary(voice, () => api.dsh?.get?.('credentials'))

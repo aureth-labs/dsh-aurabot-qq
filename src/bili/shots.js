@@ -98,7 +98,7 @@ export function createShotStore({ max = 300 } = {}) {
       // 超过上限就删最旧的（列表尾 = 最旧）
       while (s.items.length > cap()) {
         const out = s.items.pop()
-        try { unlinkSync(join(dir(), out.file)) } catch (error) {}
+        try { unlinkSync(join(dir(), out.file)) } catch (error) { /* 临时截图清不掉：下次启动再清 */ }
       }
       saveShots(s)
       return item
@@ -120,7 +120,7 @@ export function createShotStore({ max = 300 } = {}) {
     let n = 0
     while (s.items.length > cap()) {
       const out = s.items.pop()
-      try { unlinkSync(join(dir(), out.file)) } catch (error) {}
+      try { unlinkSync(join(dir(), out.file)) } catch (error) { /* 临时截图清不掉：下次启动再清 */ }
       n++
     }
     if (n) saveShots(s)
