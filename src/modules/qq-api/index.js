@@ -122,6 +122,8 @@ export function memberPage(data, offset = 0) {
       nickname: String(row.nickname || '').slice(0, 100),
       card: String(row.card || '').slice(0, 100),
       role: String(row.role || 'unknown').slice(0, 20),
+      ...(['ready', 'loading', 'missing', 'unavailable'].includes(row.nickname_status)
+        ? { nickname_status: row.nickname_status } : {}),
     })
     if (JSON.stringify(page()).length > RESULT_CHARS) { members.pop(); break }
   }
