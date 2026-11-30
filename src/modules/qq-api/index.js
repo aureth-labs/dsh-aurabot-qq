@@ -104,8 +104,28 @@ export function cleanOutboundParams (action, params, cleanText) {
 /** 只留表里写的参数，模型多写的不传给网关。 */
 export function pickParams(action, params) {
   const out = {}
-  for (const p of paramsOf(action)) if (params[p.name] !== undefined) out[p.name] = params[p.name]
+  for (const p of paramsOf(action)) {
+    if (action === 'get_group_member_list' && p.name === 'offset') continue
+    if (params[p.name] !== undefined) out[p.name] = params[p.name]
+  }
   return out
+}
+
+/** Keep complete member records within the tool budget; never cut JSON mid-member. */
+export function memberPage(data, offset = 0) {
+  if (!Array.isArray(data)) throw new Error('群成员接口未返回列表')
+  const members = []
+  const page = () => ({ total: data.length, offset, next_offset: offset + members.length < data.length ? offset + members.length : null, members })
+  for (const row of data.slice(offset)) {
+    members.push({
+      user_id: String(row.user_id),
+      nickname: String(row.nickname || '').slice(0, 100),
+      card: String(row.card || '').slice(0, 100),
+      role: String(row.role || 'unknown').slice(0, 20),
+    })
+    if (JSON.stringify(page()).length > RESULT_CHARS) { members.pop(); break }
+  }
+  return JSON.stringify(page())
 }
 
 export default {
@@ -145,6 +165,8 @@ export default {
             try { params = JSON.parse(param || '{}') } catch (error) { return { ok: false, message: 'param 不是合法的 JSON' } }
             if (!params || typeof params !== 'object' || Array.isArray(params)) return { ok: false, message: 'param 要是 JSON 对象' }
             const name = String(action || '')
+            if (name === 'get_group_member_list' && params.offset !== undefined &&
+                (!Number.isSafeInteger(params.offset) || params.offset < 0)) return { ok: false, message: 'offset 要填非负整数' }
             const no = refusal({ action: name, params, cfg: api.config(), owner: isOwner(), chat })
             if (no) return { ok: false, message: no }
             // 原始动作里的文本/转发/卡片参数也过出站清洗（和 QQ 投递同一套），别让工具文字走旁路露出。
@@ -157,7 +179,9 @@ export default {
             api.log.info(`qq_api：${chat.chatId} 调用 ${name}`)
             try {
               const data = await qqCall(name, cleaned.params, { timeoutMs: 15000, retries: 0 })
-              return { ok: true, message: clipText(JSON.stringify(data ?? null), RESULT_CHARS) }
+              return { ok: true, message: name === 'get_group_member_list'
+                ? memberPage(data, params.offset ?? 0)
+                : clipText(JSON.stringify(data ?? null), RESULT_CHARS) }
             } catch (error) {
               if (error?.code === 'unsupported-action') return { ok: false, message: `当前网关不支持 QQ 接口「${name}」` }
               throw error
