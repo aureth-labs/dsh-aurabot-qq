@@ -5,7 +5,7 @@ import { fetchImage } from '../core/net.js'
 import { windowMinutes } from '../core/time-window.js'
 import { resolveAudience } from './qzone-audience.js'
 import { cleanOutboundText } from '../chat/reply.js'
-import { createQzoneOneBot } from './qzone-web.js'
+import { createQzoneOneBot } from '../adapters/qq/qzone-web.js'
 
 const toMin = (hhmm) => {
   const [h, m] = String(hhmm).split(':').map(Number)

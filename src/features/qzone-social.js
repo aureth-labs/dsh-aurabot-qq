@@ -4,7 +4,7 @@
 import { dataDir, readJson, writeJson } from '../core/store.js'
 import { inHourWindow } from '../core/time-window.js'
 import { isSilence, stripMarkdown, cleanOutboundText } from '../chat/reply.js'
-import { createQzoneOneBot } from './qzone-web.js'
+import { createQzoneOneBot } from '../adapters/qq/qzone-web.js'
 
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 

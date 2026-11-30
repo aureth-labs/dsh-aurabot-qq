@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createQzoneOneBot } from '../src/features/qzone-web.js'
+import { createQzoneOneBot } from '../src/adapters/qq/qzone-web.js'
 import { createNative } from '../src/adapters/qq/native.js'
 import { supportedActions } from '../src/adapters/qq/probe.js'
 import { normalize } from '../src/core/config.js'
