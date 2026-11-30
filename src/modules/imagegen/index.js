@@ -179,7 +179,7 @@ export default {
       execute: async (args, exec) => {
         const { prompt, format, shape, image, images, count, size, notice } = args
         const cfg = api.config()
-        const reviewedOwner = chat.kind === 'group' && requestCheck.consumeOwnerApproval?.(exec) === true
+        const reviewedOwner = chat.kind === 'group' && requestCheck?.consumeOwnerApproval?.(exec) === true
         const ownerRequest = reviewedOwner || hub.turnSendersAllOwner(sessionId) || (chat.kind === 'group' && hub.turnDirectFromOwner?.(sessionId))
         if (cfg.imageGen.ownerOnly && !ownerRequest && !privateCapabilityAllowed(cfg, chat, 'image')) return { ok: false, message: '本轮未获绘图授权（当前开启了“只给主人画”），尚未开始生成。群聊也能画：请主人在群里直接 @ 我提出请求，改图时同时引用目标原图；多人同时提出请求时请分开发送。私聊也需要授权，转私聊不会自动放行。后续新请求会重新检查权限。' }
         try { drawFormat(format) } catch (error) { return { ok: false, message: error.message } }
