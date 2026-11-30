@@ -21,7 +21,7 @@ import { parseMessageEvent, gifFrames, segmentsOf } from './inbound.js'
 import { parseReply, bubbleDelay, wantsVoice, itemsToLine, cleanOutboundText, cleanOutboundSegments, capOutboundSegments, clockLabel, tidyPunctuation, stripAcpLeak, hasSuspectTagShape } from './reply.js'
 import { decideGroupReply, engagedHint, pickAutoReply, pickDirectRequester, policyFor, sameNameNote, topicRelevance } from './group-policy.js'
 import { checkAllowed, groupResponseMode, shouldObserveGroup, levelFor, presetFor, isOwner, groupOwnerTools } from './access.js'
-import { proactiveOn } from '../core/proactive.js'
+import { proactiveBlocked, proactiveOn } from '../core/proactive.js'
 import { fetchImage, segmentBytes } from '../core/net.js'
 import { toMono16k } from '../voice/wav.js'
 import { asrConfigured, transcribeAudio } from '../voice/asr.js'
@@ -477,19 +477,24 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
 
   /**
    * 这条发送要不要过门闸。
-   * - 没注入门闸（旧环境 / 纯测试）→ 不过，逐字节等价于改造前；
+   * - 没注入门闸（旧环境 / 纯测试）→ 不判策略，但**主动开口总闸照样生效**（见 passOutbound）；
    * - `outboundDone` 为真 → 上游（modules.js 的模块包装层）已经判过并会自己结算，别再判一次；
    * - 只有带 `sourceModule`（模块发起）或显式 `enginePolicy`（引擎路径）才归治理管，
    *   hub 内部发送（回合回复、命令回执、语音补表情……）永远不带这两个标记，行为不变。
    */
   function wantsOutbound(opts) {
-    if (!outboundGuard || !opts) return false
+    if (!opts) return false
     if (opts.outboundDone) return false
     return Boolean(opts.sourceModule || opts.enginePolicy)
   }
 
   /** 门闸判定：门闸自己抛错按放行处理（治理故障不得阻断正常回复）。 */
   function passOutbound(ask) {
+    // 主动开口总闸（core/proactive.js）：关掉后她不再主动冒出来（不碎碎念/不分享/不插话/不主动私信），
+    // 但「回应」路径不带 sourceModule/enginePolicy，永远到不了这里，照旧回消息。
+    // 判在这里而不是各功能各判一次——模块与引擎的主动发送全部经过本函数，一处关全关。
+    const off = proactiveBlocked(getConfig())
+    if (off) return { action: 'deny', reason: off }
     if (!outboundGuard) return { action: 'allow', reason: 'no-guard' }
     try {
       const r = outboundGuard(ask)

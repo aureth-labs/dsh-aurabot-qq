@@ -8,7 +8,9 @@ import { dirname, join } from 'node:path'
 import { loadConfig, ownerAuthorizationRevision, saveConfig } from '../src/core/config.js'
 
 let api
-const root = mkdtempSync(join(tmpdir(), 'aurabot-backup-'))
+// Windows 上 tmpdir() 可能给 8.3 短名（C:\Users\YIYUFU~1\...），而 backup 内部一律 realpath；
+// 不归一的话 mock 里按字面比较 source/destination 永远不命中，故障注入静默失效。
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'aurabot-backup-')))
 const put = (rel, text) => {
   const file = join(root, rel)
   mkdirSync(dirname(file), { recursive: true })
@@ -183,7 +185,7 @@ test('仅配置备份：只带配置/人格，排除画作、表情、截图、�
 
 test('整机和配置备份仅排除已知的生活推进旧暂存，保留正式状态及备份', async () => {
   const previous = process.env.AURABOT_DATA_DIR
-  const base = realpathSync(tmpdir())
+  const base = realpathSync.native(tmpdir())
   const dir = mkdtempSync(join(base, 'aurabot-life-backup-'))
   process.env.AURABOT_DATA_DIR = dir
   const id = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
@@ -224,21 +226,21 @@ test('整机和配置备份仅排除已知的生活推进旧暂存，保留正�
     }
   } finally {
     process.env.AURABOT_DATA_DIR = previous
-    const resolved = realpathSync(dir)
+    const resolved = realpathSync.native(dir)
     if (dirname(resolved) === base) rmSync(resolved, { recursive: true, force: true })
   }
 })
 
 function isolatedBackup(t) {
   const previous = process.env.AURABOT_DATA_DIR
-  const base = realpathSync(tmpdir())
+  const base = realpathSync.native(tmpdir())
   const sandbox = mkdtempSync(join(base, 'aurabot-backup-paths-'))
   const dir = join(sandbox, 'data')
   mkdirSync(dir)
   process.env.AURABOT_DATA_DIR = dir
   t.after(() => {
     process.env.AURABOT_DATA_DIR = previous
-    const resolved = realpathSync(sandbox)
+    const resolved = realpathSync.native(sandbox)
     if (dirname(resolved) === base) rmSync(resolved, { recursive: true, force: true })
   })
   const write = (rel, value) => {

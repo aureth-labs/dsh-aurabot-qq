@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -39,8 +39,11 @@ for (const value of [undefined, '4']) test(`可选 CPU 入口：线程 ${value |
   const r = spawnSync(python, [f.entry, ...args], { env, encoding: 'utf8' })
   assert.equal(r.status, 0, r.stderr)
   const trace = JSON.parse(readFileSync(f.trace, 'utf8'))
-  assert.deepEqual(trace.argv, [join(f.project, 'core.py'), ...args])
-  assert.equal(trace.cwd, f.project)
+  // argv[0] 由 python 侧回传，Windows 上会把 8.3 短名（TEMP 里常见的 YIYUFU~1）展开成长名，
+  // 两边都走 realpath 归一后再比，免得同一台机器换个卷 / 换 8dot3 设置就假红。
+  assert.equal(realpathSync.native(trace.argv[0]), realpathSync.native(join(f.project, 'core.py')))
+  assert.deepEqual(trace.argv.slice(1), args)
+  assert.equal(realpathSync.native(trace.cwd), realpathSync.native(f.project))
   assert.equal(trace.device, 'cpu')
   assert.equal(trace.mkldnn, false)
   assert.deepEqual(trace.segments, [1, 6, 8])
