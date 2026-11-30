@@ -1585,6 +1585,7 @@ export function apply(ctx) {
       message: b.enabled ? '已打开：她会主动找你了' : '已关闭：她不会主动找你，只有你先说话她才回',
     }
   })
+
   route('/panel/purpose/preview', async () => {
     const pu = use('purpose')
     if (typeof pu?.preview !== 'function') return { ok: false, available: false, message: '目的引擎模块没在跑，没法预览' }
