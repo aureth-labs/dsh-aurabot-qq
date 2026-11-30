@@ -7,6 +7,9 @@
 // 这里返回 deny 就不会执行，能拿到「命令原文」，比只靠提示词可靠。
 
 import { isOwner } from '../chat/access.js'
+import { dataDir } from '../core/store.js'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 
 const CONFIRM_RE = /^(确认|确认执行|同意|同意执行|允许|允许执行|可以|执行吧|放行|yes|y|ok)$/i
 const CANCEL_RE = /^(取消|取消执行|拒绝|不要|不|不行|别|停|停手|拦下|no|n)$/i
@@ -45,6 +48,17 @@ const EXEC_RULES = [
   { label: '强制改系统目录权限', re: /\b(?:takeown|icacls)\s+[^\n]*(?:[a-zA-Z]:\\Windows|\/etc|\/usr|\/bin)\b/i },
   { label: 'chmod 根目录', re: /\bchmod\s+-R\s+777\s+\/(?:\s|$)/i },
   { label: 'forkshell 炸弹', re: /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}/ },
+  // ── 主人特别要求：爬机密、打站点这些必须他点头 ──
+  // xray / afrog 既是扫描器又是常见代理客户端名，光出现单词就拦会误伤（查进程名时踩过），
+  // 所以只认「当命令用」的写法。
+  { label: '扫描/攻击站点', re: /\b(?:nmap|masscan|sqlmap|nikto|nuclei|ffuf|gobuster|dirb|dirsearch|wfuzz|hydra|medusa|metasploit|msfconsole)\b/i },
+  { label: '扫描/攻击站点', re: /(?:^|[\s;&|])(?:xray|afrog)\s+(?:-|\/|webscan|scan)/i },
+  { label: '爆破/猜密码', re: /\b(?:hashcat|john(?:\.exe)?\s+--|crackmapexec|kerbrute|patator|burp)\b/i },
+  { label: '抓取/爬站', re: /\b(?:wget\s+[^\n]*\s-(?:r|m|mirror)\b|scrapy\s+crawl|curl\s+[^\n]*--recipient|httrack|siteSucker)\b/i },
+  { label: '翻本机凭据/密钥', re: /(?:id_rsa|id_ed25519|\.credentials\.yaml|\.aws[\\/]credentials|\.ssh[\\/]|\.netrc|credentials\.json|SAM\b|SECURITY\s+hive)/i },
+  { label: '外传文件', re: /\b(?:scp\s|rsync\s[^\n]*\s\S+@|curl\s+[^\n]*-T\s|ftp\s+(?:put|mput)|rclone\s+copy)\b/i },
+  { label: '关掉安全软件', re: /\b(?:Set-MpPreference|Add-MpPreference|Disable-(?:WindowsDefender|NetFirewall)|netsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off)\b/i },
+  { label: '改 hosts/代理链', re: /(?:[\\/]etc[\\/]hosts|System32[\\/]drivers[\\/]etc[\\/]hosts)/i },
 ]
 
 /** 只在命令位置才算的危险命令词。 */
@@ -404,6 +418,22 @@ function scanAll (text, depth = 0) {
   return scanMentions(stripped, depth)
 }
 
+/** 内网/本机地址：web_fetch 这类只读工具也走确认，避免被拿去摸内网和云元数据。 */
+const INTERNAL_RE = /^(?:https?|file):\/\/(?:127\.|localhost|0\.0\.0\.0|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.169\.254|[^/]*\.local|\[::1\])/i
+
+/** 工具调用 → 风险（没有风险返回 null）。shell 看命令原文，web_fetch 看目标地址。 */
+export function riskOfToolCall (tool, args = {}) {
+  const name = String(tool || '')
+  if (name === 'bash' || name === 'pwsh') {
+    return isDangerousCommand(String(args.command || args.cmd || ''))
+  }
+  if (name === 'web_fetch' || name === 'web_search') {
+    const url = String(args.url || '')
+    if (url && INTERNAL_RE.test(url)) return { label: '访问内网/本机地址' }
+  }
+  return null
+}
+
 /** 判断一条命令是否危险；返回命中的规则（含中文标签），不危险返回 null。 */
 export function isDangerousCommand (command) {
   const text = String(command || '')
@@ -452,9 +482,26 @@ export function createDangerGuard ({ getConfig, deliver, chatOfSession, isOwnedS
     return true
   }
 
+  // 计划日志：每次带副作用的工具调用记一行，事后能回放她想做什么、被谁放行/拦下
+  const PLAN_LOG_DIR = () => {
+    try { return dataDir ? dataDir('logs') : '' } catch (error) { return '' }
+  }
+  function logPlan (row) {
+    const dir = PLAN_LOG_DIR()
+    if (!dir) return
+    try {
+      mkdirSync(dir, { recursive: true })
+      const file = join(dir, `plans-${new Date().toISOString().slice(0, 10)}.jsonl`)
+      appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), ...row }) + '\n', 'utf8')
+    } catch (error) {
+      log?.debug?.('计划日志写不进去：', error.message)
+    }
+  }
+
   /**
    * 工具执行前：命中危险规则就发 QQ 问主人，等回复；确认才放行。
    * next() 返回 allow；返回 deny 时 DSH 会把 reason 给模型。
+   * 每次带副作用的调用都会往 logs/plans-YYYY-MM-DD.jsonl 记一行，事后能回放她当时想干什么。
    */
   async function preExecute (exec, next) {
     if (disposed) return { kind: 'deny', reason: '插件已卸载，取消旧工具调用。' }
@@ -467,12 +514,17 @@ export function createDangerGuard ({ getConfig, deliver, chatOfSession, isOwnedS
       }
     }
     const cfg = getConfig() || {}
-    if (!cfg.security || cfg.security.dangerConfirm !== true) return next()
+    const enabled = Boolean(cfg.security && cfg.security.dangerConfirm === true)
     const tool = String(exec && exec.name || '')
-    if (tool !== 'bash' && tool !== 'pwsh') return next()
-    const command = String(exec.arguments && exec.arguments.command || '')
-    const danger = isDangerousCommand(command)
-    if (!danger) return next()
+    const args = (exec && exec.arguments) || {}
+    const command = String(args.command || args.cmd || '')
+    const target = String(args.url || args.file || args.path || '')
+    if (!enabled) return next()
+    const danger = riskOfToolCall(tool, args)
+    if (!danger) {
+      logPlan({ tool, target, command, risk: '', decision: 'allow' })
+      return next()
+    }
     const sessionId = exec.agent && exec.agent.session && exec.agent.session.id
     // 只管 aurabot 自己开的会话。tools/pre-execute 是进程级的，同一个 DSH 进程里主人自己开的
     // Web GUI / CLI 会话也会走到这里；那些命令不归这个守卫管，不该被 QQ 的安全策略拦下
@@ -487,20 +539,23 @@ export function createDangerGuard ({ getConfig, deliver, chatOfSession, isOwnedS
     const chatId = chatOfSession ? String(chatOfSession(sessionId) || '') : ''
     const owner = String(ownerQQ ? ownerQQ() : '')
     const ownerChat = owner ? `private:${owner}` : ''
-    // 是我的会话但认不出聊天（比如 QQ 会话刚建立、映射还没落盘）：不敢放也不敢问，仍然拦下
+    // 是我的会话但认不出聊天（比如 QQ 会话刚建立、映射还没落盘）：不敢放也不敢问，仍然拦下。
+    // 宿主自己的 GUI/CLI 会话在上面的 owned === false 分支已经放行了，走不到这里。
     if (!chatId || chatId !== ownerChat) {
+      logPlan({ tool, target, command, risk: danger.label, decision: 'deny-非主人会话' })
       log?.warn?.(`危险命令已拦下（非主人私聊 ${chatId || '未知'}）：${clip(command, 120)}`)
       return { kind: 'deny', reason: `这条命令被安全策略拦下了（${danger.label}）：只有主人私聊里、并且经过主人确认才能执行。` }
     }
     // 同一个人已经在等确认：别再发第二条，直接拦
     if (pending.has(chatId)) {
-      return { kind: 'deny', reason: `上一条危险命令还在等主人确认（${danger.label}），这条先不执行。` }
+      logPlan({ tool, target, command, risk: danger.label, decision: 'deny-等确认中' })
+      return { kind: 'deny', reason: `上一条危险操作还在等主人确认（${danger.label}），这条先不执行。` }
     }
     const seconds = Math.max(1, Math.round(timeoutMs / 1000))
     const question = [
-      `⚠️ 危险命令确认（${danger.label}）`,
-      clip(command, 260),
-      `回复「确认」执行，回复「取消」拦下；${seconds} 秒内没回也会拦下。`,
+      `⚠️ 危险操作确认（${danger.label}）`,
+      clip(command || target, 260),
+      `回复「确认」放行，回复「取消」拦下；${seconds} 秒内没回也会拦下。`,
     ].join('\n')
     let ok = false
     try {
@@ -523,11 +578,13 @@ export function createDangerGuard ({ getConfig, deliver, chatOfSession, isOwnedS
         log?.warn?.(`危险命令确认已失效（开关或主人已变），拦下：${clip(command, 120)}`)
         return { kind: 'deny', reason: `危险命令确认已失效（${danger.label}）：确认开关或主人身份在执行前发生了变化，请重新发起。` }
       }
+      logPlan({ tool, target, command, risk: danger.label, decision: 'allow-主人确认' })
       log?.info?.(`主人确认执行危险命令（${danger.label}）：${clip(command, 120)}`)
       return next()
     }
-    log?.info?.(`主人没确认危险命令（${danger.label}），已拦下：${clip(command, 120)}`)
-    return { kind: 'deny', reason: `危险命令被主人拦下了（${danger.label}）：主人没有回复「确认」。要执行的话，请主人在私聊里回复「确认」后再试；也可以换个安全的做法。` }
+    logPlan({ tool, target, command, risk: danger.label, decision: 'deny-没确认' })
+    log?.info?.(`主人没确认危险操作（${danger.label}），已拦下：${clip(command || target, 120)}`)
+    return { kind: 'deny', reason: `这个操作被主人拦下了（${danger.label}）：主人没有回复「确认」。要执行的话，请主人在私聊里回复「确认」后再试；也可以换个安全的做法。` }
   }
 
   /**

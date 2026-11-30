@@ -5,6 +5,7 @@ import { fetchImage } from '../core/net.js'
 import { windowMinutes } from '../core/time-window.js'
 import { resolveAudience } from './qzone-audience.js'
 import { cleanOutboundText } from '../chat/reply.js'
+import { proactiveOn } from '../core/proactive.js'
 
 const toMin = (hhmm) => {
   const [h, m] = String(hhmm).split(':').map(Number)
@@ -238,6 +239,7 @@ export function createQzone({ getConfig, onebot, hub, log, onDiary, pickImage, c
   async function tick() {
     const cfg = getConfig()
     if (!cfg.enabled || !cfg.diary.enabled) return
+    if (!proactiveOn(cfg)) return // 主动开口总闸关着：不自己写日记
     const s = state()
     const today = dayKey()
     if (s.plan.day !== today) {

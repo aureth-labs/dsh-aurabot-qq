@@ -139,7 +139,6 @@ before(async () => {
 after(async () => {
   fake?.dispose()
   await mock?.close()
-  setTimeout(() => process.exit(0), 200).unref()
 })
 
 test('没设置：私聊、群聊都用全局模型（DSH 默认）', async () => {

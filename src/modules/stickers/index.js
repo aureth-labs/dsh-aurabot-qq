@@ -72,6 +72,22 @@ export default {
           },
         }),
       ]
+      // 上网找表情：主人说「去找点XX表情」时用。真的联网搜图 → 下载 → 入库存
+      tools.push(defineTool({
+        name: 'qq_find_sticker',
+        description: '上网找表情包，把搜到的收进自己的表情库。keyword 写想要的情绪或内容（如「委屈」「猫猫开心」「嘲讽」）。主人说「去找点XX表情」「网上找几张XX表情」时用，你自己缺某种情绪的表情时也可以用。只收小尺寸、接近方形的图，太大的一律跳过（所以可能搜一轮只收进来两三张，正常）。收进来之后名字会在后台自动起好，不用你起。',
+        properties: {
+          keyword: str('想找什么样的表情（情绪或内容，简短）'),
+          count: int('找几张（默认 6 张，最多 12 张）'),
+        },
+        required: ['keyword'],
+        execute: async ({ keyword, count }) => {
+          if (!api.config().stickers.enabled) return { ok: false, message: '表情包功能关着' }
+          // 不是主人发话时收窄一点，免得被刷
+          const n = hub.turnHasOwner(sessionId) ? count : Math.min(Number(count) || 3, 3)
+          return store.searchOnline(String(keyword || ''), { count: n })
+        },
+      }))
       // 「她挑」模式：聊天里刚收到的表情，喜欢就凭编号收下；也能收自己刚画的图
       // （「只听主人的」下，别人在场时不能自己收，得等主人发话）
       tools.push(defineTool({
@@ -244,7 +260,7 @@ export default {
     api.route('/sticker/caption-status', async () => ({ ok: true, ...store.captionStatus() }))
     api.route('/sticker/caption-stop', async () => ({ ok: true, ...store.captionCancel() }))
     api.route('/sticker/import-qq', async () => store.importFromQQ())
-    api.rule(() => '- 主人让你存某个表情（「存一下」「导入这个表情」）时用 qq_save_sticker；让你把 QQ 收藏里的表情导进来时用 qq_import_qq_stickers。别人让你存，不用理。')
+    api.rule(() => '- 主人让你存某个表情（「存一下」「导入这个表情」）时用 qq_save_sticker；让你把 QQ 收藏里的表情导进来时用 qq_import_qq_stickers；让你「去网上找点 XX 表情」时用 qq_find_sticker。别人让你存，不用理。')
     api.route('/sticker/upload', async (req) => {
       const b = await http.body(req)
       const buf = Buffer.from(String(b.data || '').replace(/^data:[^,]+,/, ''), 'base64')

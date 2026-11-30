@@ -52,7 +52,6 @@ before(async () => {
 after(async () => {
   fake?.dispose()
   await mock?.close()
-  setTimeout(() => process.exit(0), 200).unref()
 })
 
 const sentToOwner = () => mock.calls.filter((c) => c.action === 'send_private_msg' && String(c.params.user_id) === OWNER)

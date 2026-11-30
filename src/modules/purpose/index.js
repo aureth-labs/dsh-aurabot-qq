@@ -10,6 +10,7 @@
 
 import { createPurpose } from '../../purpose/module.js'
 import { defineTool, str } from '../../tools/tools.js'
+import { proactiveOn } from '../../core/proactive.js'
 
 export default {
   id: 'purpose',
@@ -124,6 +125,7 @@ export default {
     })
     api.route('/purpose/fire', async () => {
       if (!api.settings().enabled) return { ok: false, message: '目的引擎没开（主动搭话页可以打开）' }
+      if (!proactiveOn(api.config())) return { ok: false, message: '主动开口总闸关着，先打开它' }
       const r = await purpose.fire('手动')
       if (!r) return { ok: false, message: '没有结果' }
       if (r.outcome === 'sent') return { ok: true, message: '已经去找你了' }

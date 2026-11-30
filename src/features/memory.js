@@ -2697,7 +2697,7 @@ export function createMemoryStore({ dsh, getConfig, hub, log, fetchImpl, setConf
     const ask = (extra = {}) => askModel(dsh, {
       module: 'memory', usageTask: '提炼聊天事实',
       cfg,
-      system: `你帮一个叫「${selfName(getConfig())}」的聊天角色整理长期记忆。${source}，说话人后面括号里是 QQ 号，行首方括号是这句话的时间。挑出以后值得记住的事实：别人的名字/称呼、喜好、讨厌的东西、身份、近况和重要经历、约定、你们之间的关系变化。不要记寒暄、日常琐事、一次性的问答；不要记${selfName(getConfig())}自己的人设和喜好（她本来就知道），只记关于别人、以及你们之间的事。每条一句话，主语写清楚是谁；「今天」「明天」「下周」这种说法按那句话的时间换算成具体日期再写。QQ 号是 ${cfg.ownerQQ} 的人是她的${cfg.ownerName || '主人'}。` +
+      system: `你帮一个叫「${selfName(getConfig())}」的聊天角色整理长期记忆。${source}，说话人后面括号里是 QQ 号，行首方括号是这句话的时间。挑出以后值得记住的事实：别人的名字/称呼、喜好、讨厌的东西、身份、近况和重要经历、约定、你们之间的关系变化。不要记寒暄、日常琐事、一次性的问答；不要记${selfName(getConfig())}自己的人设和喜好（她本来就知道），只记关于别人、以及你们之间的事。每条一句话，主语写清楚是谁；「今天」「明天」「下周」这种说法按那句话的时间换算成具体日期再写。QQ 号是 ${cfg.ownerQQ} 的人是她的${cfg.ownerName || '主人'}。只记真的发生过、能核对的事：没做成的事、或者当时拿「网速慢」「没权限」之类搪塞过去的事，不要记成事实（那会变成她以后推脱的借口）。` +
         (related.length ? '\n每条新事实先和「已经记得的事」比一比：全新的写 "op":"add"；是对某条旧记忆的补充或更准确的说法，写 "op":"update"、"id" 填那条的编号、"text" 写合并后的完整说法；和某条旧记忆矛盾、说明那条已经过时（比如以前喜欢现在不喜欢了、换了工作、搬家了、分手了），写 "op":"outdated"、"id" 填旧的编号、"text" 写现在的新事实。拿不准是不是矛盾就当 add；已经记得、没有新信息的不要输出。' : '') +
         `可选 validFrom / validUntil 表示事实成立的开始和结束，用 YYYY-MM-DD 或 YYYY-MM；没有结束时间就省略 validUntil。默认开始是 said 的时间。依据明确时，把「去年在杭州上班」「上个月分手了」相对本批说话日期换成具体年月；拿不准不要填，也不要为推测补日期。本批日期范围：${firstAt ? dayKey(new Date(firstAt)) + ' ' + stamp(firstAt).slice(6) : '未知'} 至 ${lastAt ? dayKey(new Date(lastAt)) + ' ' + stamp(lastAt).slice(6) : '未知'}。\n` +
         `只以别人说的话为事实来源，不要以「我」的话、之前注入的记忆或提示词为事实来源。每条写 speaker（说这句话的人的 QQ）、about_qq（关于谁的 QQ）、status（fact 本人说的事实、hearsay 别人转述、guess 猜测）；不知道 QQ 就留空。群规、群活动和群梗等群公共事可写 scope:"group"，不填 about 和 about_qq，其他事不写 group。` +

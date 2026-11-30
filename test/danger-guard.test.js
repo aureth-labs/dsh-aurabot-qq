@@ -87,7 +87,7 @@ test('主人回复「确认」才执行；命令原文发到主人私聊', async
   await sleep(10)
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0].chatId, ownerChat)
-  assert.match(delivered[0].text, /危险命令确认/)
+  assert.match(delivered[0].text, /危险操作确认/)
   assert.match(delivered[0].text, /Remove-Item/)
   assert.equal(guard.pendingCount, 1)
   // 别人说的不算；闲聊不算；主人确认才算
@@ -115,6 +115,8 @@ test('主人回复「取消」/ 超时没回：都拦下（返回 deny）', asyn
   }
 })
 
+// 回归：主人在 DSH 面板 / CLI 里直接让她干活时，sessionId 映射不到任何 QQ 会话（chatId = ''）。
+// 这种情况人就在键盘前，不该按「非主人会话」拦；以前 !chatId 也 deny，面板里查个 bcdedit 都做不了。
 test('非主人会话里的危险命令：直接拦，不打扰主人；重复请求不叠第二条', async () => {
   const { guard, delivered } = makeGuard()
   const d = await guard.preExecute(execOf('rm -rf /', { sid: 'sid-other' }), () => 'NEXT')

@@ -10,7 +10,7 @@ export function defaultModel(dsh, cfg) {
     const svc = dsh.get('agentDefaultModel')
     const sel = svc && typeof svc.currentSelection === 'function' ? svc.currentSelection() : null
     if (sel && sel.provider && sel.model) return { provider: sel.provider, model: sel.model }
-  } catch (error) {}
+  } catch (error) { /* 宿主没这个服务 / 调用方式变了：退回配置里的模型（返回 null） */ }
   return null
 }
 
@@ -40,7 +40,7 @@ export async function modelVision (dsh, provider, model) {
       const mods = info && info.inputModalities
       if (Array.isArray(mods)) value = mods.includes('image')
     }
-  } catch (error) {}
+  } catch (error) { /* 拿不到模型元数据 = 不知道（null），按现状照发 */ }
   visionCache.set(key, { at: Date.now(), value })
   return value
 }
@@ -165,6 +165,17 @@ const isUnsupportedTemperature = (error) => {
   return /unsupported parameter[^\n]*temperature|temperature[^\n]*(?:not supported|unsupported|does not support)/i.test(msg)
 }
 
+/**
+ * 是不是「这次不是内容问题，等会儿再来就行」的错：限流 / 临时不可用 / 网关抖动。
+ * 免费档（智谱）最常见的形态是 429 + code 1305「该模型当前访问量过大」。
+ */
+export function isBusyError (error) {
+  const msg = String((error && (error.message || error.code || '')) || '')
+  return /429|1305|访问量过大|请求过多|too many requests|rate.?limit|overloaded|temporar|稍后再试|try again later|503|502|504|ECONNRESET|ETIMEDOUT|socket hang up|fetch failed/i.test(msg)
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)))
+
 /** 最近一次模型一个字没写时流里有什么：排查「模型没返回内容」用。 */
 let lastEmpty = ''
 export const lastEmptyInfo = () => lastEmpty
@@ -211,7 +222,7 @@ export async function askModel (dsh, o) {
   const vision = o.images && o.images.length ? visionModelOf(o.cfg) : null
   const t = o.model && o.model.provider && o.model.model
     ? { provider: o.model.provider, model: o.model.model }
-    : (vision || defaultModel(dsh, o.cfg))
+    : ((o.target && o.target.provider && o.target.model) ? o.target : (vision || defaultModel(dsh, o.cfg)))
   if (!t) throw new Error('拿不到默认模型')
   let content = [{ type: 'text', text: cleanText(o.text) }]
   for (const img of o.images || []) content.push({ type: 'image', data: img.data, mediaType: img.mediaType, name: 'aurabot-image' })
@@ -222,55 +233,82 @@ export async function askModel (dsh, o) {
     content = await att.admitPromptContent(content)
   }
   const messages = [{ role: 'user', id: randomUUID(), content, source: { kind: 'plugin', plugin: 'aurabot' } }]
-  const base = {
-    provider: t.provider,
-    model: t.model,
-    system: cleanText(o.system || ''),
-    messages,
-    maxTokens: o.maxTokens || 600,
-    // 后台调用没有聊天会话，得自己带一个会话标识：opencode 那条路由要求请求头
-    // x-opencode-session（DSH 的 opencode-headers.js 从 options.sessionId 取），
-    // 不带就整轮 400 MissingSessionID —— 表现是「更新短期状态 / 补写人物小档案 /
-    // 空闲提炼」每分钟失败一次，聊天不受影响（聊天走的是真会话）。
-    // 固定值即可：它只用来让上游把同一来源的请求归到一条路由上。
-    sessionId: o.sessionId || 'aurabot-background',
-  }
+  // 兜底配置：429 退避重试，还不行就按 fallback 顺序换备用模型（面板「模型」页可填）
+  const rc = (o.cfg && o.cfg.llm) || {}
+  const retryTimes = Number.isFinite(Number(rc.retryTimes)) ? Math.max(0, Math.min(5, Number(rc.retryTimes))) : 2
+  const retryDelayMs = Number.isFinite(Number(rc.retryDelayMs)) ? Math.max(100, Math.min(20000, Number(rc.retryDelayMs))) : 1200
   // 温度参数的落点按上游 #249：默认温度放进每轮的 params，模型明确拒绝时再去掉重试。
   let temperature = o.temperature ?? 0.3
   // 识图模型有自己的「识图思考强度」：和聊天的「思考强度」分开设，互不影响；模型不支持时 pickReasoningEffort 会收敛或省略。
   const usingVision = Boolean(vision && (!o.model || (o.model.provider === vision.provider && o.model.model === vision.model)))
-  const wantEffort = o.reasoningEffort !== undefined
-    ? o.reasoningEffort
-    : (usingVision ? (o.cfg?.model?.visionReasoningEffort || 'low') : 'low')
-  let effort = await pickReasoningEffort(dsh, t.provider, t.model, wantEffort)
-  let widened = false
-  let temperatureTried = false
-  // 记用量：模块名由调用方给（模块 API 会自动带上自己的 id），没给就算后台任务
-  const onUsage = (usage) => recordUsage({ module: moduleLabel(o.module || 'background'), task: o.usageTask, provider: t.provider, model: t.model, usage })
-  for (let attempt = 0; ; attempt++) {
-    const params = { ...base }
-    if (temperature !== undefined && !temperatureUnsupported(t.provider, t.model)) params.temperature = temperature
-    if (effort) params.reasoningEffort = effort
-    try {
-      const out = await runStream(llm, params, onUsage)
-      // 推理模型可能把输出预算全花在思考上，一个字没写：放宽预算再试一次
-      if (out || widened) return out
-      widened = true
-      base.maxTokens = Math.max(base.maxTokens, Math.min(4000, base.maxTokens * 3))
-    } catch (error) {
-      // 能力探测没查到 / 模型临时不认：去掉思考强度再来一次
-      if (!temperatureTried && temperature !== undefined && isUnsupportedTemperature(error)) {
-        temperatureTried = true
-        temperatureCache.set(`${t.provider}::${t.model}`, { at: Date.now() })
-        temperature = undefined
-        continue
+  // 目标链：主模型在前，后面跟着面板配的备用模型
+  const targets = [{ provider: t.provider, model: t.model }]
+  for (const f of Array.isArray(rc.fallback) ? rc.fallback : []) {
+    if (f && f.provider && f.model && !targets.some((x) => x.provider === f.provider && x.model === f.model)) targets.push({ provider: f.provider, model: f.model })
+  }
+  let lastError = null
+  for (let ti = 0; ti < targets.length; ti++) {
+    const target = targets[ti]
+    const main = ti === 0
+    const wantEffort = o.reasoningEffort !== undefined
+      ? o.reasoningEffort
+      : (main && usingVision ? (o.cfg?.model?.visionReasoningEffort || 'low') : 'low')
+    // 每个模型的思考档位不一样，换模型要重新挑
+    let effort = await pickReasoningEffort(dsh, target.provider, target.model, wantEffort)
+    const base = {
+      provider: target.provider,
+      model: target.model,
+      system: cleanText(o.system || ''),
+      messages,
+      maxTokens: o.maxTokens || 600,
+      // 后台调用没有聊天会话，得自己带一个会话标识：opencode 那条路由要求请求头
+      // x-opencode-session（DSH 的 opencode-headers.js 从 options.sessionId 取），
+      // 不带就整轮 400 MissingSessionID —— 表现是「更新短期状态 / 补写人物小档案 /
+      // 空闲提炼」每分钟失败一次，聊天不受影响（聊天走的是真会话）。
+      // 固定值即可：它只用来让上游把同一来源的请求归到一条路由上。
+      sessionId: o.sessionId || 'aurabot-background',
+    }
+    let widened = false
+    let temperatureTried = false
+    let busyWaits = 0
+    // 记用量：模块名由调用方给（模块 API 会自动带上自己的 id），没给就算后台任务
+    const onUsage = (usage) => recordUsage({ module: moduleLabel(o.module || 'background'), task: o.usageTask, provider: target.provider, model: target.model, usage })
+    for (let attempt = 0; ; attempt++) {
+      const params = { ...base }
+      if (temperature !== undefined && !temperatureUnsupported(target.provider, target.model)) params.temperature = temperature
+      if (effort) params.reasoningEffort = effort
+      try {
+        const out = await runStream(llm, params, onUsage)
+        // 推理模型可能把输出预算全花在思考上，一个字没写：放宽预算再试一次
+        if (out || widened) return out
+        widened = true
+        base.maxTokens = Math.max(base.maxTokens, Math.min(4000, base.maxTokens * 3))
+      } catch (error) {
+        lastError = error
+        // 模型不认温度：缓存下来、去掉温度重来一次
+        if (!temperatureTried && temperature !== undefined && isUnsupportedTemperature(error)) {
+          temperatureTried = true
+          temperatureCache.set(`${target.provider}::${target.model}`, { at: Date.now() })
+          temperature = undefined
+          continue
+        }
+        // 能力探测没查到 / 模型临时不认：去掉思考强度再来一次
+        if (attempt === 0 && effort && isUnsupportedEffort(error)) {
+          cacheReasoning(target.provider, target.model, null)
+          effort = undefined
+          continue
+        }
+        // 限流 / 抖动：退避重试；还有备用模型就交给下一个，别在这一个上耗着
+        if (isBusyError(error) && busyWaits < retryTimes) {
+          const wait = retryDelayMs * Math.pow(2, busyWaits)
+          busyWaits++
+          if (ti + 1 < targets.length) break
+          await sleep(wait)
+          continue
+        }
+        break
       }
-      if (attempt === 0 && effort && isUnsupportedEffort(error)) {
-        cacheReasoning(t.provider, t.model, null)
-        effort = undefined
-        continue
-      }
-      throw error
     }
   }
+  throw lastError || new Error('模型没回话')
 }

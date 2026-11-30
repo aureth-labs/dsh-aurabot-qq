@@ -762,6 +762,23 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
 .ab-grp-row>.ab-row{flex-direction:column;align-items:flex-start;gap:4px}
 .ab-grp-row>.ab-row>.ab-ctl{width:100%}
 .ab-code{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;background:var(--ab-card-2);border:1px solid var(--ab-line);border-radius:8px;padding:8px 10px;white-space:pre-wrap;word-break:break-all;margin:6px 0 0}
+/* ---------- 主动开口总闸 · 状态条 ---------- */
+.ab-gate{display:flex;align-items:center;gap:14px;margin-top:14px;padding:13px 18px;border-radius:var(--ab-radius);border:1px solid var(--ab-line);background:var(--ab-card);box-shadow:var(--ab-shadow)}
+.ab-gate.on{border-color:rgba(61,127,214,.42);background:linear-gradient(110deg,var(--ab-foam),transparent 62%),var(--ab-card)}
+.ab-gate.off{border-color:rgba(214,90,90,.5);background:linear-gradient(110deg,rgba(214,90,90,.11),transparent 62%),var(--ab-card)}
+.ab-gate .lamp{width:11px;height:11px;border-radius:50%;flex:none}
+.ab-gate.on .lamp{background:#3d7fd6;box-shadow:0 0 0 4px rgba(61,127,214,.16)}
+.ab-gate.off .lamp{background:#d65a5a;box-shadow:0 0 0 4px rgba(214,90,90,.16)}
+.ab-gate .gmain{flex:1;min-width:0}
+.ab-gate .t{font-weight:650;font-size:14.5px;color:var(--ab-text)}
+.ab-gate.off .t{color:#c04a4a}
+.ab-gate .s{font-size:12.5px;color:var(--ab-sub);margin-top:3px}
+.ab-gate .outlets{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.ab-gate .outlet{font-size:11.5px;padding:1px 8px;border-radius:999px;border:1px solid var(--ab-line);color:var(--ab-sub);background:var(--ab-card-2)}
+.ab-gate .outlet.dead{opacity:.42;text-decoration:line-through}
+.ab-gate .gside{display:flex;flex-direction:column;align-items:flex-end;gap:6px;flex:none}
+.ab-dim{opacity:.42;filter:grayscale(1)}
+.ab-dim .ab-switch,.ab-dim button{pointer-events:none}
 `
     function useStyle() {
       useEffect(() => {
@@ -1082,7 +1099,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (!curGroup || last[curGroup.id] === cur.id) return
         const next = { ...last, [curGroup.id]: cur.id }
         setLast(next)
-        try { localStorage.setItem('aurabot.navlast', JSON.stringify(next)) } catch (e) {}
+        try { localStorage.setItem('aurabot.navlast', JSON.stringify(next)) } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ }
       }, [cur.id])
       const openGroup = (g) => go((g.list.find((t) => t.id === last[g.id]) || g.list[0]).id)
       const toggleFind = () => { setFind((f) => (f === null ? '' : null)); setHi(0) }
@@ -1136,7 +1153,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     class TabBoundary extends React.Component {
       constructor(p) { super(p); this.state = { error: null } }
       static getDerivedStateFromError(error) { return { error } }
-      componentDidCatch(error) { try { localStorage.setItem('aurabot.tab', 'overview') } catch (e) {} }
+      componentDidCatch(error) { try { localStorage.setItem('aurabot.tab', 'overview') } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } }
       render() {
         if (!this.state.error) return this.props.children
         return h(Card, { title: '这一页出错了' },
@@ -1176,12 +1193,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       useEffect(() => {
         get('/update/check').then(setUpd).catch(() => {})
         let seen = null
-        try { seen = localStorage.getItem('aurabot.seenVersion') } catch (e) {}
+        try { seen = localStorage.getItem('aurabot.seenVersion') } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ }
         if (seen && seen !== st.version) get('/changelog').then((r) => r.notes && setNotes(r.notes))
         // 第一次打开（新安装）不弹更新说明，直接记下当前版本
-        else if (!seen) { try { localStorage.setItem('aurabot.seenVersion', st.version) } catch (e) {} }
+        else if (!seen) { try { localStorage.setItem('aurabot.seenVersion', st.version) } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } }
       }, [st.version])
-      const dismiss = () => { try { localStorage.setItem('aurabot.seenVersion', st.version) } catch (e) {} setNotes(null) }
+      const dismiss = () => { try { localStorage.setItem('aurabot.seenVersion', st.version) } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } setNotes(null) }
       const copy = (text) => { try { navigator.clipboard.writeText(text); toast('复制好了', 'ok') } catch (e) { toast('复制失败，手动选中复制吧', 'err') } }
       const apply = async () => {
         if (!upd || busy) return
@@ -2079,7 +2096,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (view === 'new') updSec(s.k, { text: pending[s.k].text })
       }
       const flip = (s) => setPending({ ...pending, [s.k]: { ...pending[s.k], view: pending[s.k].view === 'new' ? 'old' : 'new' } })
-      const setMode = (w) => { if (w && waiting) { toast('先把 AI 润色的那几节选定一版', 'err'); return } setWhole(w); try { localStorage.setItem('aurabot.persona.whole', w ? '1' : '0') } catch (e) {} }
+      const setMode = (w) => { if (w && waiting) { toast('先把 AI 润色的那几节选定一版', 'err'); return } setWhole(w); try { localStorage.setItem('aurabot.persona.whole', w ? '1' : '0') } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } }
       const titles = edit ? edit.secs.map((s) => s.title) : []
       const suggest = PSEC_SUGGEST.filter((t) => !titles.includes(t))
       return h('div', { className: 'ab-persona' },
@@ -3842,7 +3859,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const social = modOn(st, 'qzone-social') ? h(QzoneSocial, { draft, setDraft, toast }) : h(ModOff, { name: '空间互动' })
       if (!on) return h('div', { className: 'ab-grid' }, h(ModOff, { name: '空间日记' }), social)
       return h('div', { className: 'ab-grid' },
-        h(Card, { title: '空间日记', right: f.sw('diary.enabled'), desc: 'ta每天会在 QQ 空间发几条说说，结合当天聊过的事，用自己的口吻写。写日记那一轮不会发到聊天里。' },
+        !st.proactive || st.proactive.enabled !== false ? null : h('div', { className: 'ab-note warn' }, '「主动开口」总闸关着：日记不会自己写，下面这些设置暂时不生效。'),
+        h(Card, { className: !st.proactive || st.proactive.enabled !== false ? '' : 'ab-dim', title: '空间日记', right: f.sw('diary.enabled'), desc: '她每天会在 QQ 空间发几条说说，结合当天聊过的事，用自己的口吻写。写日记那一轮不会发到聊天里。' },
           h(Row, { label: '每天写几次' }, f.num('diary.timesPerDay', { min: 0, max: 6 })),
           h(Row, { label: '时间段', hint: '在这段时间里随机挑时间' }, f.text('diary.windowStart', { size: 'sm' }), h('span', { className: 'ab-muted' }, '到'), f.text('diary.windowEnd', { size: 'sm' })),
           h(Row, { label: '两篇至少隔' }, f.num('diary.minGapMinutes', { min: 0 }), h('span', { className: 'ab-muted' }, '分钟')),
@@ -3901,6 +3919,44 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       )
     }
 
+    // 主动开口总闸：面板顶部那条，任何页都能一眼看到她会不会自己冒出来。
+    // 关着 = 她不会主动找你（不搭话、不碎碎念、不写日记、不分享、不插话），只有你先说话她才回。
+    function ProactiveBar({ st, reload, toast }) {
+      const p = st && st.proactive
+      if (!p) return null
+      const on = p.enabled !== false
+      const hm = (h0) => String(h0).padStart(2, '0') + ':00'
+      const clock = (t) => { try { return new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) } catch (e) { return '' } }
+      const set = async (v) => {
+        try {
+          const r = await post('/proactive/config', { enabled: v })
+          toast(r.message, r.ok ? 'ok' : 'err')
+          if (r.ok) reload()
+        } catch (e) { toast(e.message, 'err') }
+      }
+      const parts = on
+        ? [
+          p.dailyMax != null ? '今天主动 ' + p.todayCount + '/' + p.dailyMax + ' 次' : '今天主动 ' + p.todayCount + ' 次',
+          p.awake ? '她现在醒着' : '她在休息（' + hm(p.awakeFrom) + '–' + hm(p.awakeTo) + ' 才开口）',
+          p.nextAt ? '下次最早 ' + clock(p.nextAt) : '',
+        ].filter(Boolean)
+        : [p.hint || '她不会主动找你']
+      return h('div', { className: cx('ab-gate', on ? 'on' : 'off') },
+        h('span', { className: 'lamp' }),
+        h('div', { className: 'gmain' },
+          h('div', { className: 't' }, on ? '主动开口：开' : '主动开口：已关闭'),
+          h('div', { className: 's' }, parts.join(' · ')),
+          h('div', { className: 'outlets' }, (p.outlets || []).map((o) => h('span', {
+            key: o.id,
+            className: cx('outlet', (!on || !o.on) && 'dead'),
+            title: !on ? '总闸关着，这项不生效' : (o.on ? '开着' : '这项自己的开关是关的'),
+          }, o.label)))),
+        h('div', { className: 'gside' },
+          h('span', { className: 'ab-small ab-muted' }, on ? '她可以自己来找你' : '只有你先说话，她才回'),
+          h(Switch, { on, onChange: set })),
+      )
+    }
+
     /**
      * 目的引擎页（tab 'speakup'）。2026-11-17 按面板统一口径重构：
      *  - 可见区 2~3 个高频组（一律纯行式：Row 直接纵向排列，label 左、控件右；
@@ -3910,6 +3966,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
      */
     function SpeakUp({ st, draft, setDraft, toast }) {
       const f = useField(draft, setDraft)
+      const gate = !st.proactive || st.proactive.enabled !== false
       // 「更多设置（N 项）」折叠子卡：与聊天页/记忆页同口径
       const more = (title, items) => (items.length ? h(Card, { title: (title || '更多设置') + '（' + items.length + ' 项）', collapsible: true, defaultOpen: false, className: 'ab-fold-sub' }, items) : null)
       const [closedReminders, setClosedReminders] = useState(() => new Set())
@@ -3920,6 +3977,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (r.ok) setClosedReminders((prev) => new Set(prev).add(id))
       }
       return h('div', { className: 'ab-grid' },
+        gate ? null : h('div', { className: 'ab-note warn' }, '「主动开口」总闸关着：下面这些设置暂时都不生效，打开面板顶部那条总闸她才会主动来找你。'),
         // ===== 可见区 ① 什么时候来找你（4 项核心节奏，纯行式：label 左、控件右）=====
         h(Card, { title: '什么时候来找你',
           desc: '只在和你的私聊里：闲的时候主动来找你说一句——每次由头不一样（分享小事、接着上次的话题、想起你的事、按时间问候……），内容是ta现想的，不是模板。群里不会这样。' },
@@ -9894,7 +9952,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
 
     function Wizard({ st, draft, setDraft, save, toast, reload, onClose }) {
       const [step, setStep] = useState(() => { try { return Number(localStorage.getItem('aurabot.wiz') || 0) } catch (e) { return 0 } })
-      const go = (i) => { setStep(i); try { localStorage.setItem('aurabot.wiz', String(i)) } catch (e) {} }
+      const go = (i) => { setStep(i); try { localStorage.setItem('aurabot.wiz', String(i)) } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } }
       const f = useField(draft, setDraft)
       const sl = st.snowluma
       const conn = st.onebot.state === 'connected'
@@ -9919,7 +9977,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const useExisting = async () => {
         const r = await post('/setup/done', { existingConnection: true })
         toast(r.message, r.ok ? 'ok' : 'err')
-        if (r.ok) { try { localStorage.removeItem('aurabot.wiz') } catch (e) {} reload(); onClose && onClose() }
+        if (r.ok) { try { localStorage.removeItem('aurabot.wiz') } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } reload(); onClose && onClose() }
       }
       // 点了接入之后每 2 秒刷新一次状态；45 秒还没好就提示去看诊断
       useEffect(() => {
@@ -10032,7 +10090,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             : h(Btn, { kind: 'primary', onClick: async () => {
               if (!(await save({ ...draft, enabled: true, dryRun: live === 'dry' }))) return
               const r = await post('/setup/done'); toast(r.message, r.ok ? 'ok' : 'err')
-              if (r.ok) { try { localStorage.removeItem('aurabot.wiz') } catch (e) {} reload(); onClose && onClose() }
+              if (r.ok) { try { localStorage.removeItem('aurabot.wiz') } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } reload(); onClose && onClose() }
             } }, '完成，让大肥鱼上线')))
     }
 
@@ -10275,7 +10333,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         tick()
         return () => { stopped = true; clear(); document.removeEventListener('visibilitychange', onVis) }
       }, [ready])
-      const go = (id) => { setTab(id); try { localStorage.setItem('aurabot.tab', id) } catch (e) {} }
+      const go = (id) => { setTab(id); try { localStorage.setItem('aurabot.tab', id) } catch (e) { /* localStorage 用不了（隐私模式 / 配额满）：这个偏好存不住，不影响功能 */ } }
       // 标签多、一屏放不下：滚轮横着滚，选中的标签自动滚进视野
       const tabsRef = useRef(null)
       useEffect(() => {
@@ -10537,6 +10595,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               h('div', { className: 'ab-switch-row' }, h('span', { className: 'ab-muted' }, '试运行'), h(Switch, { on: cfg.dryRun, onChange: (v) => toggleRun('dryRun', v), title: '开着时只写日志，不真的发到 QQ（记忆照写）' })),
               h('div', { className: 'ab-switch-row' }, h('span', { className: 'ab-muted' }, '调试'), h(Switch, { on: cfg.debug, onChange: (v) => toggleRun('debug', v), title: '调试：不真发，也不写任何记忆和聊天流水，只在日志里看。开它会自动关掉试运行' })))),
           showWizard ? h(Wizard, { st, draft, setDraft: setD, save, toast, reload, onClose: () => setWizardOpen(false) }) : null,
+          showWizard ? null : h(ProactiveBar, { st, reload, toast }),
           showWizard ? null : h(NavBar, {
             tabs, cur: curTab, go, dirtyOf: tabDirty, subRef: tabsRef,
             mark: (t) => {
