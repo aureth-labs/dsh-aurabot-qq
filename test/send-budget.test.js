@@ -242,7 +242,7 @@ test('concurrent completed replies can use only one extra slot for the same targ
   })
 })
 
- test('the reserved final slot carries voice and cannot increase another target budget', async t => {
+ test('the reserved final slot carries voice and cannot be reused by tools', async t => {
    const s = setup(t)
    const budget = createSendBudget()
    await withSendBudget(budget, async () => {
