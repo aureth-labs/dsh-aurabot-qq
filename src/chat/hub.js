@@ -1,4 +1,4 @@
-import { compactReplyItems, createSendBudget, currentSendBudget, remainingMessages, respectReplyMedia, singleMediaDelivered, withSendBudget } from './send-budget.js'
+import { compactReplyItems, createSendBudget, currentSendBudget, remainingMessages, respectReplyMedia, singleMediaDelivered, withFinalReply, withSendBudget } from './send-budget.js'
 // 消息中枢：QQ 会话 ↔ DSH 会话。
 //   收：OneBot 事件 → 白名单 / 群聊策略 → 拼好文案（带发言人、群上下文、图片、语音转写）→ 喂进对应 DSH 会话
 //   发：DSH 会话一轮结束 → 取最终正文 → 拆条 / 语音 / 表情 → 发回原来的 QQ 会话
@@ -1552,7 +1552,8 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     const current = active || outputSources.get(chatId)
     const sources = current && { ...current, system: new Map(current.system), memory: [...current.memory] }
     const budget = opts.sendBudget || currentSendBudget() || createSendBudget()
-    return withSendBudget(budget, () => outputScope.run({ chatId, sources, sent: 0, blocked: false, allowPromptEcho: false }, () => deliverWithEnginePolicy(chatId, text, opts)))
+    const send = () => outputScope.run({ chatId, sources, sent: 0, blocked: false, allowPromptEcho: false }, () => deliverWithEnginePolicy(chatId, text, opts))
+    return withSendBudget(budget, () => opts.finalReply ? withFinalReply(chatId, send) : send())
   }
 
   /**
@@ -1926,7 +1927,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       // 发完再放开：发送期间来的消息也攒到下一段。
       // 没有中间段在发的时候就走原来的路径（同步开始、release 跟着这一条走），时序和以前一模一样；
       // 只有前面真有中间段没发完时才排队，保证最后一段一定是最后一条（#214 review）。
-      const sendLast = () => deliver(chatId, text, { wantVoice, autoReply, userText: st.lastText || '', own: true, onDelivered, fromThinking, sendBudget })
+      const sendLast = () => deliver(chatId, text, { wantVoice, autoReply, userText: st.lastText || '', own: true, onDelivered, fromThinking, sendBudget, finalReply: true })
         .catch((error) => log.warn('发送出错：', error.message))
         .finally(() => release(chatId, turnToken))
       const pending = sendChain.get(chatId)

@@ -1,8 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
-// Tools and the final reply share one model-turn budget. Background jobs and
-// explicit panel actions keep their existing lifecycle.
+// Tools and interim replies share a model-turn budget. A completed turn may
+// use one final reply slot when they exhaust it. Background jobs and explicit
+// panel actions keep their existing lifecycle.
 const scope = new AsyncLocalStorage()
+const finalReply = new AsyncLocalStorage()
+const budgetKey = chatId => String(chatId).replace(/:(\d+)$/, (_, id) => `:${Number(id)}`)
 const SEND_ACTIONS = new Set([
   'send_msg', 'send_group_msg', 'send_private_msg',
   'send_forward_msg', 'send_group_forward_msg', 'send_private_forward_msg',
@@ -16,7 +19,14 @@ export const messageLimit = chatId => String(chatId).startsWith('group:') ? 3 : 
 export const createSendBudget = () => ({ counts: new Map(), delivered: new Map() })
 export const currentSendBudget = () => scope.getStore()
 export const withSendBudget = (budget, fn) => scope.run(budget, fn)
-export const remainingMessages = chatId => Math.max(0, messageLimit(chatId) - (scope.getStore()?.counts.get(chatId) || 0))
+export const withFinalReply = (chatId, fn) => finalReply.run(budgetKey(chatId), fn)
+export function remainingMessages(chatId) {
+  chatId = budgetKey(chatId)
+  const count = scope.getStore()?.counts.get(chatId) || 0
+  const normal = messageLimit(chatId) - count
+  // Keep normal bubble limits; only an exhausted completed turn gets one slot.
+  return Math.max(0, normal, normal <= 0 && finalReply.getStore() === chatId ? normal + 1 : 0)
+}
 
 /** Reserve before I/O so concurrent tools cannot overshoot. An uncertain
  * failure still spends its slot; HTTP retries inside one call share that slot.
@@ -30,7 +40,8 @@ export function reserveMessage(action, params = {}) {
   if (id == null || id === '') return
   const chatId = `${group ? 'group' : 'private'}:${Number(id)}`
   const count = budget.counts.get(chatId) || 0
-  if (count >= messageLimit(chatId)) {
+  const limit = messageLimit(chatId) + (finalReply.getStore() === chatId ? 1 : 0)
+  if (count >= limit) {
     const error = new Error('这次请停止发送，不要换工具或拆分调用继续发。对话中自然说明调整，不复述内部发送额度或限流规则。')
     error.code = 'AURABOT_MESSAGE_LIMIT'
     throw error

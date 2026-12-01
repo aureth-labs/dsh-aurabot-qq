@@ -98,10 +98,10 @@ test('registered tool calls and turn/end use the same budget and reset next turn
   const chat = { kind: 'group', groupId: '2', chatId: 'group:2' }
   await s.hub.pushToSession(chat, [{ type: 'text', text: '第一轮' }], '1')
   await new Promise(r => setTimeout(r, 40))
-  assert.equal(s.sends().length, 3)
+  assert.equal(s.sends().length, 4)
   await s.hub.pushToSession(chat, [{ type: 'text', text: '第二轮' }], '1')
   await new Promise(r => setTimeout(r, 40))
-  assert.equal(s.sends().length, 4)
+  assert.equal(s.sends().length, 5)
 })
 
 test('global mood retains its cause locally but never injects another chat or a fixed food preference', t => {
@@ -130,10 +130,10 @@ test('everyStep intermediate messages share the final reply budget', async t => 
   const chat = { kind: 'group', groupId: '2', chatId: 'group:2' }
   await s.hub.pushToSession(chat, [{ type: 'text', text: '第一轮' }], '1')
   await new Promise(r => setTimeout(r, 60))
-  assert.equal(s.sends().length, 3)
+  assert.equal(s.sends().length, 4)
   await s.hub.pushToSession(chat, [{ type: 'text', text: '第二轮' }], '1')
   await new Promise(r => setTimeout(r, 60))
-  assert.equal(s.sends().length, 4)
+  assert.equal(s.sends().length, 5)
 })
 
 test('a confirmed tool image satisfies a single image-only request without a duplicate final bubble', async t => {
@@ -211,4 +211,33 @@ test('automatic voice conversion preserves real mentions and QQ faces', async t 
   assert.ok(s.sends().every(c => !c.params.message.some(it => it.type === 'record')))
   await s.hub.deliver('private:1', '晚安', { simulate: true })
   assert.ok(s.sends()[2].params.message.some(it => it.type === 'record'), 'ordinary short replies still support automatic voice')
+})
+
+for (const [chatId, max] of [['group:2', 3], ['private:1', 5]]) {
+  test(`${chatId}: tools cannot consume the completed turn's last reply`, async t => {
+    const s = setup(t)
+    const budget = createSendBudget()
+    await withSendBudget(budget, async () => {
+      const action = chatId.startsWith('group:') ? 'send_group_msg' : 'send_private_msg'
+      const target = chatId.startsWith('group:') ? { group_id: 2 } : { user_id: 1 }
+      for (let i = 0; i < max; i++) await s.onebot.call(action, { ...target, message: [{ type: i ? 'image' : 'text', data: i ? { file: 'base64://x' } : { text: '开始绘图' } }] })
+      await assert.rejects(s.onebot.call(action, { ...target, message: '工具不能加发' }), { code: 'AURABOT_MESSAGE_LIMIT' })
+      await s.hub.deliver(chatId, hundred.join('|||'), { simulate: true, finalReply: true })
+      assert.equal(s.sends().length, max + 1)
+      assert.match(s.sends().at(-1).params.message.at(-1).data.text, /第100项/)
+      await s.hub.deliver(chatId, '重复回调不能再加发', { simulate: true, finalReply: true })
+      assert.equal(s.sends().length, max + 1)
+    })
+    for (let turn = 0; turn < 5; turn++) await s.hub.deliver(chatId, '新一轮照常回复', { simulate: true, finalReply: true })
+    assert.equal(s.sends().length, max + 6)
+  })
+}
+
+test('concurrent completed replies can use only one extra slot for the same target', async t => {
+  const s = setup(t)
+  await withSendBudget(createSendBudget(), async () => {
+    for (let i = 0; i < 3; i++) await s.onebot.call('send_group_msg', { group_id: 2, message: '工具' })
+    await Promise.allSettled(Array.from({ length: 20 }, () => s.hub.deliver('group:2', '最终正文', { simulate: true, finalReply: true })))
+    assert.equal(s.sends().length, 4)
+  })
 })
