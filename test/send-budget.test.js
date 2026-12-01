@@ -241,3 +241,15 @@ test('concurrent completed replies can use only one extra slot for the same targ
     assert.equal(s.sends().length, 4)
   })
 })
+
+ test('the reserved final slot carries voice and cannot increase another target budget', async t => {
+   const s = setup(t)
+   const budget = createSendBudget()
+   await withSendBudget(budget, async () => {
+     for (let i = 0; i < 3; i++) await s.onebot.call('send_group_msg', { group_id: 2, message: '工具' })
+     await s.hub.deliver('group:2', '<voice>画好了</voice>', { simulate: true, finalReply: true })
+     assert.equal(s.sends().length, 4)
+     assert.ok(s.sends().at(-1).params.message.some(x => x.type === 'record'))
+     await assert.rejects(s.onebot.call('send_group_msg', { group_id: 2, message: '后续工具' }), { code: 'AURABOT_MESSAGE_LIMIT' })
+   })
+ })
