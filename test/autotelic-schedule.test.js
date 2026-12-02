@@ -93,7 +93,10 @@ test('computeNextFire：区间随机 + 安静时段推离', () => {
   assert.ok(new Date(at3).getHours() >= 8, '不落安静时段')
   // 当日额度用尽 → 次日起点（08:00）
   const at4 = computeNextFire({ now: noon, cfg, lastRunAt: noon, countToday: 3, random: () => 0 })
-  assert.equal(new Date(at4).getDate(), new Date(noon).getDate() + 1)
+  // 跨月（比如 11-30）时 getDate()+1 会算出 31，得按真实次日比
+  const nextDay = new Date(noon)
+  nextDay.setDate(nextDay.getDate() + 1)
+  assert.equal(new Date(at4).toDateString(), nextDay.toDateString(), '当日额度用尽 → 次日')
   assert.equal(new Date(at4).getHours(), 8)
 })
 

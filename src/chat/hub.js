@@ -21,6 +21,7 @@ import { parseMessageEvent, gifFrames, segmentsOf } from './inbound.js'
 import { parseReply, bubbleDelay, wantsVoice, itemsToLine, cleanOutboundText, cleanOutboundSegments, capOutboundSegments, clockLabel, tidyPunctuation, stripAcpLeak, hasSuspectTagShape } from './reply.js'
 import { decideGroupReply, engagedHint, pickAutoReply, pickDirectRequester, policyFor, sameNameNote, topicRelevance } from './group-policy.js'
 import { checkAllowed, groupResponseMode, shouldObserveGroup, levelFor, presetFor, isOwner, groupOwnerTools } from './access.js'
+import { proactiveBlocked, proactiveOn } from '../core/proactive.js'
 import { fetchImage, segmentBytes } from '../core/net.js'
 import { toMono16k } from '../voice/wav.js'
 import { asrConfigured, transcribeAudio } from '../voice/asr.js'
@@ -49,6 +50,7 @@ import { currentTimeLine } from './time-context.js'
 import { SESSION_BACKOFF, isSessionBackoff } from './session-backoff.js'
 import { recordSessionUsage } from '../core/usage.js'
 import { chatMessageOrigin } from './receipts.js'
+import { createBotGuard } from './bot-guard.js'
 
 // QQ 会话的工作区目录，第一次收到消息时自动创建。面板「连接」页能改（config.workspaceDir，#32）；
 // 没填就用环境变量 AURABOT_WORKSPACE，再没有：老安装沿用 C:\Aurabot\qq-chats，新安装放在用户目录下（不用往 C 盘根目录写）
@@ -427,6 +429,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     }
   }
   const titleFilter = createTitleFilter({ getConfig, onebot, log }) // 勾选的群里，头衔是某个词的成员（别的机器人）不理
+  const botGuard = createBotGuard({ getConfig, log }) // 没挂头衔时兜底：拉黑的号不理 + 两个 AI 互聊时静默
   const groupMembers = new Map() // groupId → { at, list }  群成员（真 @ 时按名字找人，缓存 10 分钟）
   const noticesFor = new Map() // chatId → [一句话]  下次交给她时带上的群事件（撤回、禁言、进群……）
   const saidElsewhere = new Map() // chatId → [{ at, text }]  别处安排她在这里发的话，下次这个聊天交给她时补进去
@@ -474,19 +477,24 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
 
   /**
    * 这条发送要不要过门闸。
-   * - 没注入门闸（旧环境 / 纯测试）→ 不过，逐字节等价于改造前；
+   * - 没注入门闸（旧环境 / 纯测试）→ 不判策略，但**主动开口总闸照样生效**（见 passOutbound）；
    * - `outboundDone` 为真 → 上游（modules.js 的模块包装层）已经判过并会自己结算，别再判一次；
    * - 只有带 `sourceModule`（模块发起）或显式 `enginePolicy`（引擎路径）才归治理管，
    *   hub 内部发送（回合回复、命令回执、语音补表情……）永远不带这两个标记，行为不变。
    */
   function wantsOutbound(opts) {
-    if (!outboundGuard || !opts) return false
+    if (!opts) return false
     if (opts.outboundDone) return false
     return Boolean(opts.sourceModule || opts.enginePolicy)
   }
 
   /** 门闸判定：门闸自己抛错按放行处理（治理故障不得阻断正常回复）。 */
   function passOutbound(ask) {
+    // 主动开口总闸（core/proactive.js）：关掉后她不再主动冒出来（不碎碎念/不分享/不插话/不主动私信），
+    // 但「回应」路径不带 sourceModule/enginePolicy，永远到不了这里，照旧回消息。
+    // 判在这里而不是各功能各判一次——模块与引擎的主动发送全部经过本函数，一处关全关。
+    const off = proactiveBlocked(getConfig())
+    if (off) return { action: 'deny', reason: off }
     if (!outboundGuard) return { action: 'allow', reason: 'no-guard' }
     try {
       const r = outboundGuard(ask)
@@ -1239,7 +1247,20 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     assertActive()
     const sid = sessionKey(agent.session?.id ?? agent.id)
     const tools = level !== 'chat' && typeof buildTools === 'function' ? buildTools({ chat, level, sessionId: sid }) : []
-    const denied = (() => { try { return hooks?.deniedTools?.() || [] } catch (error) { return [] } })()
+    // DSH 自带的 agent 编排/自我管理工具：对「在 QQ 上聊天的她」只有干扰（实测她会拿 edit/write/pwsh 当自己是管电脑的 agent，
+    // 又拿「我只是聊天角色没权限」推脱）。真正操作电脑要用的 read/glob/grep/pwsh/write/web_* 留着，这里只摘掉这些。
+    // 2026-11-02 清理：团队任务 / 子代理 / 记忆别名（team_task_*、spawn_teammate、list_agents、
+    // send_message、wait_agent、interrupt_agent、recall_memory、remember、switch_model_mode）
+    // 在本机 DSH 0.2.1 里已不存在，列着只会让 tools.restrict 每轮刷 "unknown global tools"。
+    // 只保留真实存在的全局工具名，行为不变。
+    const AGENT_ONLY = [
+      'purge_apply', 'purge_revert', 'purge_status',
+      'manual_memory', 'memory_library',
+      'unlag_refresh', 'load_workspace_dependencies',
+    ]
+    const denied = (() => {
+      try { return [...new Set([...(hooks?.deniedTools?.() || []), ...AGENT_ONLY])] } catch (error) { return AGENT_ONLY.slice() }
+    })()
     // 模块（重）启动代际也进 key：热重载后工具名通常不变，但工具对象是旧实例的闭包（issue #73），
     // 只比名字会一直 return，会话里永远用旧实现/旧状态；带上代际就整套重挂。
     let gen = 0
@@ -1991,6 +2012,8 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     if (disposed) return
     const cfg = getConfig()
     text = cleanOutboundText(text, cleaningFor(chatId))
+    // 记下她说过的话：别的机器人在复读她时（两个 AI 对刷的典型开场）能立刻识别
+    if (chatId.startsWith('group:')) botGuard.rememberSelf(chatId.slice(6), text)
     if (text.trim() && hooks?.reply) {
       try {
         const next = await hooks.reply(text, { chatId, userText: opts.userText || '' })
@@ -2750,6 +2773,16 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     // 按群头衔过滤：这条当没看见（不进群聊上下文、不触发回复，@ 她、主人命令也一样）
     if (msg.kind === 'group' && await titleFilter.shouldIgnore(event)) return
     if (disposed || wasCleared()) return
+    // 别的机器人防护：拉黑名单 / 在复读她 / 群里两个 AI 正在对刷 → 这条当没看见。
+    // 主人的话永远放行（互聊冷静期里主人还能用 /silent 之类救场）。
+    if (msg.kind === 'group' && !isOwner(cfg, msg.userId)) {
+      const gate = botGuard.note(msg.groupId, msg.userId, msg.text)
+      if (gate.ignore) {
+        log.info(`群 ${msg.groupId}：${gate.reason} → 不回`)
+        logChat(msg.chatId, msg.nickname, msg.text, msg.userId)
+        return
+      }
+    }
     bump('received')
 
     // 群里的每条消息都记进缓冲（给上下文和「群里在不在聊」用）
@@ -2941,6 +2974,8 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         await Promise.race([groupEntry.voicePromise, sleep(2000)])
         if (groupEntry.voiceText) msg.wakeText = groupEntry.voiceText
       }
+      // 主动开口总闸关着：群里只有被 @、被引用、被叫到名字才回（那些是「回应」），不主动插话
+      if (!proactiveOn(cfg)) pol.interjectChance = 0
       // 群里最近在聊的（窗口内最后几条）和她有多相关
       const recentTexts = (groupBuf.get(msg.groupId) || []).filter((x) => now - x.t < pol.activeWindowSec * 1000).slice(-6).map((x) => x.text)
       let memScore = 0
@@ -4544,6 +4579,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     runTurnInChat,
     receiveOwnerMessage,
     titleFilter,
+    botGuard,
     runSystemTurn,
     systemSessionCooldown,
     chatCooldown,

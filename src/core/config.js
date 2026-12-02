@@ -18,6 +18,9 @@ const VISION_EFFORTS = ['low', 'high', 'max']
 
 export const DEFAULTS = {
   enabled: false, // 总开关：关着一句都不发
+  // 主动开口总闸：关掉后她不再「自己冒出来说话」——不碎碎念、不写日记、不主动分享/评论/在群里插话、不起话题。
+  // 下面各功能自己的开关仍然有效，只是全部串在这一个闸门后面；你主动找她，她照常回。
+  proactive: { enabled: true },
   dryRun: true, // 试运行：只记日志不真发
   debug: false, // 调试：不真发 + 不写记忆/流水，只在日志里看（和试运行互斥）
   setupDone: false, // 首次使用向导走完了没有
@@ -79,6 +82,10 @@ export const DEFAULTS = {
   // 留空 = 跟随 DSH 默认；vision: auto/on/off（聊天模型自己能不能收图片）；
   // visionModel: 单独选的识图模型 —— 配了它以后图片先交给它看，聊天模型只收文字描述
   model: { provider: '', model: '', reasoningEffort: 'low', vision: 'auto', visionModel: { provider: '', model: '' }, visionReasoningEffort: 'low' },
+  // 模型调用兜底：免费档热门模型经常撞 429（1305 访问量过大），退避重试；还不行就按 fallback 顺序换备用模型
+  llm: { retryTimes: 2, retryDelayMs: 1200, fallback: [] }, // fallback: [{ provider, model }]
+  // 别的机器人防护：拉黑的 QQ 号一律不理；同群内出现重复刷屏（两个 AI 互相对话）就静默一阵
+  guard: { enabled: true, botIds: [], loopGuard: true, loopWindow: 6, loopRepeat: 3, cooldownSec: 180 },
   // 按聊天选模型（主人在面板「模型」页设）：私聊 QQ 号 > 群号 > 所有私聊 / 所有群默认 > 上面的全局模型；没写的一级退到下一级
   chatEfforts: {}, // QQ 聊天单独选择的思考档位
   chatModels: { privateDefault: { provider: '', model: '', reasoningEffort: '' }, groupDefault: { provider: '', model: '', reasoningEffort: '' }, privates: {}, groups: {} },
@@ -528,6 +535,8 @@ function normalizeNotice(v, legacyNotify) {
 export function normalize(raw) {
   const c = deepMerge(DEFAULTS, raw)
   c.enabled = bool(c.enabled, false)
+  if (!isObj(c.proactive)) c.proactive = {}
+  c.proactive.enabled = bool(c.proactive.enabled, true) // 主动开口总闸，默认开（老配置行为不变）
   c.dryRun = bool(c.dryRun, true)
   c.debug = bool(c.debug, false)
   if (c.debug) c.dryRun = true
@@ -853,6 +862,22 @@ export function normalize(raw) {
 
   delete c.mood.maxInjectPerDay // 旧版的「每天最多提醒几次」，现在心情明显时每轮都会带上
   c.snowluma.webuiPort = num(c.snowluma.webuiPort, 15099, 1, 65535)
+  c.snowluma.watchFreeze = bool(c.snowluma.watchFreeze, true) // 冻死（控制台没响应但进程还在）时自动重启
+  // 模型兜底：429 退避重试的次数/间隔，以及失败后按顺序切换的备用模型
+  if (!isObj(c.llm)) c.llm = { retryTimes: 2, retryDelayMs: 1200, fallback: [] }
+  c.llm.retryTimes = num(c.llm.retryTimes, 2, 0, 5)
+  c.llm.retryDelayMs = num(c.llm.retryDelayMs, 1200, 100, 20000)
+  c.llm.fallback = (Array.isArray(c.llm.fallback) ? c.llm.fallback : [])
+    .map((x) => ({ provider: String(x?.provider || '').trim(), model: String(x?.model || '').trim() }))
+    .filter((x) => x.provider && x.model).slice(0, 5)
+  // 别的机器人：拉黑名单 + 互聊循环检测
+  if (!isObj(c.guard)) c.guard = { enabled: true, botIds: [], loopGuard: true, loopWindow: 6, loopRepeat: 3, cooldownSec: 180 }
+  c.guard.enabled = bool(c.guard.enabled, true)
+  c.guard.botIds = qqList(c.guard.botIds)
+  c.guard.loopGuard = bool(c.guard.loopGuard, true)
+  c.guard.loopWindow = num(c.guard.loopWindow, 6, 2, 30)
+  c.guard.loopRepeat = num(c.guard.loopRepeat, 3, 2, 30)
+  c.guard.cooldownSec = num(c.guard.cooldownSec, 180, 10, 86400)
   // 老配置只有一个 consolidateAt：换成两个时间点（它 + 12 小时后）
   if (!Array.isArray(raw?.memory?.consolidateTimes) && raw?.memory?.consolidateAt) {
     const [hh, mm] = hhmm(raw.memory.consolidateAt, '04:00').split(':').map(Number)

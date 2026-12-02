@@ -181,6 +181,8 @@ export async function startMockOneBot({ selfId = '20000002', token = 'mock-token
     sent: (action) => calls.filter((c) => !action || c.action === action),
     async close() {
       for (const s of sockets) s.destroy()
+      // HTTP 的 keep-alive 空闲连接不在 sockets 里，close() 会一直等它们断 —— 测试进程就卡在 after 里退不掉
+      server.closeAllConnections?.()
       await new Promise((r) => server.close(r))
     },
   }

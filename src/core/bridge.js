@@ -123,7 +123,8 @@ export function createBridge({ ctx, getConfig, setConfig, hub, mods, log, versio
   }
 
   function clearTools() {
-    for (const off of toolOffs) { try { off() } catch (error) {} }
+    // 撤工具：单个失败不拦着后面的
+    for (const off of toolOffs) { try { off() } catch (error) { /* 见上 */ } }
     toolOffs = []
     toolNames = []
   }
@@ -174,7 +175,8 @@ export function createBridge({ ctx, getConfig, setConfig, hub, mods, log, versio
     const h = req.headers || {}
     const auth = String(h.authorization || h.Authorization || '')
     let given = auth.startsWith('Bearer ') ? auth.slice(7).trim() : String(h['x-aurabot-token'] || '')
-    if (!given) try { given = new URL(req.url, 'http://x').searchParams.get('token') || '' } catch (error) {}
+    // req.url 解析不了就当没带 token：下面按没密钥处理
+  if (!given) try { given = new URL(req.url, 'http://x').searchParams.get('token') || '' } catch (error) { /* 见上 */ }
     const a = Buffer.from(given)
     const b = Buffer.from(cfg.bridge.token)
     return a.length === b.length && timingSafeEqual(a, b)

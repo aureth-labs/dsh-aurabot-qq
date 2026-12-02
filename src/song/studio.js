@@ -1,3 +1,5 @@
+// [qq-pwsh-fix 2026-11-02] 系统 PATH 里没有 powershell.exe，spawn/execFile 裸名会 ENOENT，改绝对路径。
+const PWSH_EXE = (process.env.SystemRoot || 'C:\\Windows') + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 // 翻唱：点歌 → 下载（网易云）→ 分离人声和伴奏 → RVC 换成她的声音 → 混音 → 截成语音条发回去。
 // 推理引擎用 Applio（MIT，固定版本），人声分离用 audio-separator，都装在一个独立的 Python 环境里，不碰系统环境。
 
@@ -784,7 +786,7 @@ export function createSongStudio({ getConfig, log, sendVoiceFile, sendText, say,
     rmSync(dest, { force: true })
     const stop = watchDownload(dirname(dest))
     try {
-      await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      await run(PWSH_EXE, ['-NoProfile', '-NonInteractive', '-Command',
         "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:AB_URL -OutFile $env:AB_OUT -UseBasicParsing -TimeoutSec $env:AB_TIMEOUT"],
       { log, env: { AB_URL: url, AB_OUT: dest, AB_TIMEOUT: String(timeoutSec) }, timeoutMs: (timeoutSec + 60) * 1000 })
     } finally {
@@ -797,7 +799,7 @@ export function createSongStudio({ getConfig, log, sendVoiceFile, sendText, say,
   async function expandZip(python, zip, dir) {
     mkdirSync(dir, { recursive: true })
     if (linux) return runInstallCommand(python, ['-m', 'zipfile', '-e', zip, dir], { log, timeoutMs: 10 * 60_000 })
-    await runInstallCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath $env:AB_ZIP -DestinationPath $env:AB_DIR -Force'],
+    await runInstallCommand(PWSH_EXE, ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath $env:AB_ZIP -DestinationPath $env:AB_DIR -Force'],
       { log, env: { AB_ZIP: zip, AB_DIR: dir }, timeoutMs: 10 * 60_000 })
   }
 

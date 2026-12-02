@@ -37,6 +37,8 @@ export const userDir = () => dataDir('modules')
 
 /** 内部源码全部按「相对 src 的路径」开放出来：lib('features/memory.js') → 那个文件导出的全部东西。 */
 const libCache = new Map()
+/** 内部源码里没加载成功的（语法坏了、缺依赖）：写模块的人调 lib() 时能看到具体是哪个文件 */
+export const libFailed = []
 export async function loadLib() {
   if (libCache.size) return libCache
   const files = []
@@ -48,16 +50,22 @@ export async function loadLib() {
     }
   }
   walk(SRC)
+  libFailed.length = 0
   for (const f of files) {
     const key = relative(SRC, f).split(sep).join('/')
-    try { libCache.set(key, await import(pathToFileURL(f).href)) } catch (error) {}
+    // 单个文件加载不了不影响其他的：记下文件名，lib(key) 会拿它报错
+    try { libCache.set(key, await import(pathToFileURL(f).href)) } catch (error) { libFailed.push({ key, message: String(error && error.message ? error.message : error).slice(0, 300) }) }
   }
   return libCache
 }
 export function lib(key) {
   const k = String(key || '').replace(/^\.?\/?(src\/)?/, '')
   const hit = libCache.get(k) || libCache.get(k + '.js')
-  if (!hit) throw new Error(`没有 ${key} 这个内部文件（看 API.md 的「内部源码」一节）`)
+  if (!hit) {
+    const bad = libFailed.find((x) => x.key === k || x.key === k + '.js')
+    if (bad) throw new Error(`内部文件 ${bad.key} 加载失败：${bad.message}`)
+    throw new Error(`没有 ${key} 这个内部文件（看 API.md 的「内部源码」一节）`)
+  }
   return hit
 }
 export const libKeys = () => [...libCache.keys()].sort()
@@ -69,6 +77,7 @@ const SNAP = '.aurabot-cache'
 /** 模块文件夹里所有文件（含子目录，不含依赖和快照）。 */
 function filesOf(dir, base = dir, out = []) {
   let list = []
+  // 读不了这个目录（刚被删、没权限）就当空的：模块文件夹是用户随便动的地方
   try { list = readdirSync(dir, { withFileTypes: true }) } catch (error) { return out }
   for (const e of list) {
     const full = join(dir, e.name)
@@ -82,7 +91,8 @@ function filesOf(dir, base = dir, out = []) {
 function stampOf(dir) {
   let t = 0
   const files = filesOf(dir)
-  for (const f of files) { try { t = Math.max(t, statSync(join(dir, f)).mtimeMs) } catch (error) {} }
+  // 文件在扫描和 stat 之间被删了：跳过它，版本戳照旧能算
+  for (const f of files) { try { t = Math.max(t, statSync(join(dir, f)).mtimeMs) } catch (error) { /* 见上 */ } }
   return Math.round(t) + files.length / 1000
 }
 const entryOf = (dir) => ENTRY.map((n) => join(dir, n)).find((p) => existsSync(p)) || ''
@@ -557,6 +567,14 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   const routesAtRoot = (id) => builtinDefs.has(id) || STABLE_ROUTES.has(id)
 
   // ---------- 给模块的 api ----------
+  /** 已经记过的错误打个标记：上层再 catch 到就不会重复记一遍。 */
+  const NOTED = Symbol('aurabot.noted')
+  const markNoted = (error) => {
+    // 冻结的 Error 打不上标记：原样抛，最坏是重复记一条
+    try { if (error && (typeof error === 'object' || typeof error === 'function')) error[NOTED] = true } catch (ignored) { /* 打不上标记不影响错误本身 */ }
+    return error
+  }
+  const isNoted = (error) => Boolean(error && typeof error === 'object' && error[NOTED])
   function makeApi(id, source, rec) {
     const mlog = logger.child(id)
     const active = () => !disposed && !rec.stopped && live.get(id) === rec
@@ -572,11 +590,11 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       if (!active()) return
       try {
         const r = fn(...args)
-        if (r && typeof r.then === 'function') return r.catch((error) => { note(id, label, error); throw error })
+        if (r && typeof r.then === 'function') return r.catch((error) => { note(id, label, error); throw markNoted(error) })
         return r
       } catch (error) {
         note(id, label, error)
-        throw error
+        throw markNoted(error)
       }
     }
     const track = (off) => {
@@ -733,6 +751,8 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     if (i >= 0) list.splice(i, 1)
   }
 
+  /** 记一笔模块出错：面板能看到（errors），日志不刷屏。 */
+  const notedAt = new Map() // `${id}:${label}` → 上次写日志的时间
   function note(id, label, error) {
     const message = String(error && error.message ? error.message : error).slice(0, 500)
     const rec = live.get(id)
@@ -740,6 +760,11 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       rec.errors.unshift({ at: Date.now(), label, message })
       rec.errors.length = Math.min(rec.errors.length, 8)
     }
+    // 同一个地方每条消息都抛（比如监听器里有 bug）：面板照记，日志 30 秒只留一条
+    const key = `${id}:${label}`
+    const now = Date.now()
+    if (now - (notedAt.get(key) || 0) < 30_000) return
+    notedAt.set(key, now)
     log.warn(`模块「${id}」${label}出错：`, message)
   }
 
@@ -855,7 +880,8 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       }
     }
     // 旧快照删掉（加载过的代码已经在内存里，删文件不影响）
-    try { for (const n of readdirSync(root)) if (join(root, n) !== snap) rmSync(join(root, n), { recursive: true, force: true }) } catch (error) {}
+    // 清旧快照：删不掉就留着（下次加载再删），不影响这次加载
+    try { for (const n of readdirSync(root)) if (join(root, n) !== snap) rmSync(join(root, n), { recursive: true, force: true }) } catch (error) { /* 见上：只是占点盘 */ }
     const mod = await import(pathToFileURL(join(snap, relative(u.dir, u.file))).href)
     return { def: mod.default, stamp }
   }
@@ -910,10 +936,16 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   /** 插件加载时：内置模块同步启动（被替换 / 关掉的跳过），自己写的随后异步加载。 */
   function boot() {
     if (disposed) return Promise.resolve()
-    const users = isUserOn() ? scanUser() : []
-    for (const def of builtins) if (wanted(def.id, users) === 'builtin') startSync(def)
+    let users = []
+    // 配置 / 文件夹读不了也得把剩下的模块启起来：这里不许整段崩
+    try { users = isUserOn() ? scanUser() : [] } catch (error) { note('@core', '扫描模块文件夹', error) }
+    for (const def of builtins) {
+      // 每个内置模块单独兜：一个判不了要不要开（配置坏了、模块定义写错）不许拖住后面所有模块
+      try { if (wanted(def.id, users) === 'builtin') startSync(def) } catch (error) { note(def.id, '启动', error) }
+    }
     return (async () => {
-      await loadLib()
+      try { await loadLib() } catch (error) { note('@core', '加载内部源码', error) }
+      if (libFailed.length) log.warn(`有 ${libFailed.length} 个内部源码没加载成功（模块里用 lib() 取会报错）：`, libFailed.map((x) => x.key).join(', '))
       if (disposed) return
       globalThis.aurabot = { lib, src: pathToFileURL(SRC).href, version, apiVersion: API_VERSION, modules: publicHandle }
       installDocs()
@@ -924,47 +956,56 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     })().catch((error) => log.error('加载自己写的模块出错：', error.message))
   }
 
-  /** 按配置和文件夹的现状，把该开的开、该关的关、改过的重新加载。 */
+  /**
+   * 按配置和文件夹的现状，把该开的开、该关的关、改过的重新加载。
+   * 整轮不会抛：每个模块单独兜着，一个坏模块只留在它自己的 errors 里，不影响其他的（也不中断这一轮）。
+   */
   let syncing = null
   let resyncRequested = false
   async function syncPass() {
-    const users = isUserOn() ? scanUser() : []
+    let users = []
+    // 扫描模块文件夹失败（配置坏了 / 目录读不了）不许整轮崩
+    try { users = isUserOn() ? scanUser() : [] } catch (error) { note('@core', '扫描模块文件夹', error); return }
     const ids = new Set([...builtinDefs.keys(), ...users.map((u) => u.id), ...live.keys()])
     for (const id of ids) {
       if (disposed || resyncRequested) return
-      const want = wanted(id, users)
-      const rec = live.get(id)
-      const u = users.find((x) => x.id === id)
-      if (!want) { if (rec) stop(id); continue }
-      if (want === 'builtin') {
-        if (rec && rec.source === 'builtin') continue
-        if (rec) stop(id)
-        if (errors.get(id)?.source === 'builtin' && !rec) continue // 内置的启动失败过，别每 3 秒重试
-        startSync(builtinDefs.get(id))
-        continue
-      }
-      // 自己写的：没跑、换了文件、改过 → (重新)加载
-      const seen = userSeen.get(id)
-      const changed = !seen || seen.file !== u.file || seen.stamp !== stampOf(u.dir)
-      if (rec && rec.source === 'user' && !changed) continue
-      if (!changed && (!rec || rec.fallback)) continue // 上次加载失败、文件也没改：等改了再试
-      if (rec) stop(id, { quiet: true })
-      if (seen && changed) log.info(`模块「${id}」文件改了，重新加载`)
-      const revision = revisions.get(id) || 0
-      const ok = await startUser(u)
-      if (disposed) return
-      // import 期间被停止或改了配置时，由下一次检查决定是否启动。
-      if ((revisions.get(id) || 0) !== revision || resyncRequested) continue
-      // 替换版加载失败：先用回内置的，免得这项功能直接没了
-      if (!ok && builtinDefs.has(id)) {
-        startSync(builtinDefs.get(id))
-        const back = live.get(id)
-        if (back) { back.fallback = true; log.warn(`模块「${id}」：你的版本没加载成功，先用内置的`) }
+      // 单个模块的任何一步都可能出岔子（读文件、算版本戳、启停、解析配置）：只记在它名下，continue 下一个
+      try {
+        const want = wanted(id, users)
+        const rec = live.get(id)
+        const u = users.find((x) => x.id === id)
+        if (!want) { if (rec) stop(id); continue }
+        if (want === 'builtin') {
+          if (rec && rec.source === 'builtin') continue
+          if (rec) stop(id)
+          if (errors.get(id)?.source === 'builtin' && !rec) continue // 内置的启动失败过，别每 3 秒重试
+          startSync(builtinDefs.get(id))
+          continue
+        }
+        // 自己写的：没跑、换了文件、改过 → (重新)加载
+        const seen = userSeen.get(id)
+        const changed = !seen || seen.file !== u.file || seen.stamp !== stampOf(u.dir)
+        if (rec && rec.source === 'user' && !changed) continue
+        if (!changed && (!rec || rec.fallback)) continue // 上次加载失败、文件也没改：等改了再试
+        if (rec) stop(id, { quiet: true })
+        if (seen && changed) log.info(`模块「${id}」文件改了，重新加载`)
+        const revision = revisions.get(id) || 0
+        const ok = await startUser(u)
+        if (disposed) return
+        // import 期间被停止或改了配置时，由下一次检查决定是否启动。
+        if ((revisions.get(id) || 0) !== revision || resyncRequested) continue
+        // 替换版加载失败：先用回内置的，免得这项功能直接没了
+        if (!ok && builtinDefs.has(id)) {
+          startSync(builtinDefs.get(id))
+          const back = live.get(id)
+          if (back) { back.fallback = true; log.warn(`模块「${id}」：你的版本没加载成功，先用内置的`) }
+        }
+      } catch (error) {
+        note(id, '检查模块变化', error)
       }
     }
     for (const id of [...userSeen.keys()]) if (!users.some((u) => u.id === id)) { userSeen.delete(id); if (errors.get(id)?.source === 'user') errors.delete(id); bumpNavigation() /* 安装的模块被删了：导航摘要要变 */ }
   }
-
   function sync() {
     if (disposed) return Promise.resolve()
     if (syncing) { resyncRequested = true; return syncing }
@@ -997,41 +1038,53 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   }
 
   // ---------- 事件 ----------
+  // 监听器出错都不往外抛（一条坏消息不能把收消息、发消息的主流程带崩）；
+  // 已经由 guard 记过的（模块自己的监听器都包了 guard）就不再记第二遍，只有 @core 的直接监听会走到这里。
   function emit(event, ...args) {
     if (disposed || event === 'chat/delivery') return
-    for (const { fn } of listeners.get(event) || []) {
-      try { const r = fn(...args); if (r && typeof r.catch === 'function') r.catch(() => {}) } catch (error) {}
+    for (const { id, fn } of listeners.get(event) || []) {
+      try {
+        const r = fn(...args)
+        if (r && typeof r.then === 'function') r.catch((error) => { if (!isNoted(error)) note(id, `事件 ${event}`, error) })
+      } catch (error) {
+        if (!isNoted(error)) note(id, `事件 ${event}`, error)
+      }
     }
   }
   /** 依次问每个模块，第一个返回真值的接管（收到消息时用）。 */
   async function claim(event, ...args) {
-    for (const { fn } of listeners.get(event) || []) {
-      try { if (await fn(...args)) return true } catch (error) {}
+    for (const { id, fn } of listeners.get(event) || []) {
+      try { if (await fn(...args)) return true } catch (error) { if (!isNoted(error)) note(id, `事件 ${event}`, error) }
     }
     return false
   }
   /** 依次让每个模块改写一个值（发回复前用）：返回 undefined 不改，null 拦下。 */
   async function filter(event, value, ...args) {
     let v = value
-    for (const { fn } of listeners.get(event) || []) {
+    for (const { id, fn } of listeners.get(event) || []) {
       try {
         const r = await fn(v, ...args)
         if (r === null) return null
         if (r !== undefined) v = r
-      } catch (error) {}
+      } catch (error) {
+        // 改写失败就当它没说话，放原来的值过去
+        if (!isNoted(error)) note(id, `改写 ${event}`, error)
+      }
     }
     return v
   }
   /** 同步版（人格、规则、模型选择这些地方不能等）：监听函数返回 Promise 的不算。 */
   function filterSync(event, value, ...args) {
     let v = value
-    for (const { fn } of listeners.get(event) || []) {
+    for (const { id, fn } of listeners.get(event) || []) {
       try {
         const r = fn(v, ...args)
         if (r && typeof r.then === 'function') continue
         if (r === null) return null
         if (r !== undefined) v = r
-      } catch (error) {}
+      } catch (error) {
+        if (!isNoted(error)) note(id, `改写 ${event}`, error)
+      }
     }
     return v
   }
@@ -1058,7 +1111,8 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     const parts = []
     for (const rec of live.values()) {
       for (const fn of rec.contexts) {
-        try { const t = fn(args); if (t) parts.push(String(t)) } catch (error) {}
+        // 一个模块拼上下文出错，就少它这一段，别把整轮对话的上下文搞没
+        try { const t = fn(args); if (t) parts.push(String(t)) } catch (error) { note(rec.id, '上下文', error) }
       }
     }
     return parts.join('\n\n')
@@ -1067,7 +1121,7 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     const out = []
     for (const rec of live.values()) {
       for (const fn of rec.rules) {
-        try { const t = typeof fn === 'function' ? fn(kind, getConfig()) : fn; for (const line of [].concat(t || [])) if (line) out.push(String(line)) } catch (error) {}
+        try { const t = typeof fn === 'function' ? fn(kind, getConfig()) : fn; for (const line of [].concat(t || [])) if (line) out.push(String(line)) } catch (error) { note(rec.id, '规则', error) }
       }
     }
     return out
@@ -1159,7 +1213,7 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       try {
         const r = typeof b === 'function' ? b({ chat: { chatId: 'private:0', kind: 'private', userId: '0' }, level: 'full', sessionId: '' }) : b
         for (const t of [].concat(r || [])) if (t?.name) names.push(t.name)
-      } catch (error) {}
+      } catch (error) { note(rec.id, '工具清单', error) } // 只是面板上少列一个工具名，不影响真的挂载
     }
     return names
   }
@@ -1309,7 +1363,10 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       const types = readFileSync(join(BUILTIN_DIR, TYPES), 'utf8')
       const tdest = join(userDir(), TYPES)
       if (!existsSync(tdest) || readFileSync(tdest, 'utf8') !== types) writeFileSync(tdest, types, 'utf8')
-    } catch (error) {}
+    } catch (error) {
+      // 数据目录写不进去（盘满、只读）：模块照常跑，只是没 API.md 和类型提示可看
+      log.debug('写 modules/ 里的接口说明失败：', error.message)
+    }
   }
 
   function promptFor(id) {

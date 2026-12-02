@@ -3,6 +3,7 @@
 
 import { dataDir, readJson, writeJson } from '../core/store.js'
 import { inHourWindow } from '../core/time-window.js'
+import { proactiveOn } from '../core/proactive.js'
 import { isSilence, stripMarkdown, cleanOutboundText } from '../chat/reply.js'
 
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
@@ -195,6 +196,7 @@ export function createQzoneSocial({ getConfig, onebot, hub, log, memory }) {
     const cfg = getConfig()
     const c = cfg.qzoneSocial
     if (!cfg.enabled || !c.enabled) return
+    if (!proactiveOn(cfg)) return // 主动开口总闸关着：不逛空间、不点赞、不评论
     if (!inHourWindow(Date.now(), cfg.speakUp.awakeFrom, cfg.speakUp.awakeTo)) return
     if (Date.now() - load().lastRun < c.intervalMin * 60_000) return
     await run()

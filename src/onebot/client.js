@@ -77,7 +77,7 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, retryDelay
   const setState = (s, detail) => {
     if (state === s) return
     state = s
-    try { onState?.(s, detail) } catch (error) {}
+    try { onState?.(s, detail) } catch (error) { /* 状态回调自己炸了：连接该建的还得建 */ }
   }
 
   /** 走一次 HTTP 或 WS；网络层失败标成 transport，业务错误照原样抛。 */
@@ -262,9 +262,10 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, retryDelay
       for (const done of [...retryWaits]) done()
       clearTimeout(timer)
       setState('stopped')
+      // 先把引用摘掉再关：onclose 里看到 ws !== sock 就不再处理
       const old = ws
       ws = null
-      try { old?.close() } catch (error) {}
+      try { old?.close() } catch (error) { /* socket 已经断了：再关一次无所谓 */ }
       // 旧连接的 onclose 已经不会再处理了（ws !== sock），在途请求现在就要收尾
       for (const [k, p] of pending) {
         clearTimeout(p.t)

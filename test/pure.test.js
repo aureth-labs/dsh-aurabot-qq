@@ -279,6 +279,20 @@ test('规则：画画、唱歌只在功能真的能用时告诉她', async () =>
   assert.match(on, /你会唱歌/)
 })
 
+test('规则：让她动手 + 不许拿网速权限搪塞', async () => {
+  const { rulesText } = await import('../src/persona/personas.js')
+  const { normalize } = await import('../src/core/config.js')
+  const priv = rulesText('private', normalize({ ownerQQ: '1' }))
+  assert.match(priv, /让你动手就动手/, '私聊要教她先动手')
+  assert.match(priv, /qq_open_folder/, '要给出说法→工具的对照')
+  assert.match(priv, /不许说没做过的事/, '没调用工具就不许说做了')
+  assert.match(priv, /网速/, '要明确禁掉网速这种借口')
+  // 群里没有本地工具，不该出现这套动手教程，但「别编原因」这条底线两边都要有
+  const soc = rulesText('social', normalize({ ownerQQ: '1' }))
+  assert.doesNotMatch(soc, /让你动手就动手/)
+  assert.match(soc, /别编原因/)
+})
+
 test('空间互动：评论清洗、好友动态筛选', async () => {
   const { cleanComment, pickFeeds } = await import('../src/features/qzone-social.js')
   assert.equal(cleanComment('**好看**\n第二句\n第三句'), '好看 第二句')

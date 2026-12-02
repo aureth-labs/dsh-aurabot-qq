@@ -59,6 +59,7 @@ import { createBridge } from './core/bridge.js'
 import { createDangerGuard, safeOwnedSession } from './security/danger.js'
 import { createAuditor } from './autotelic/audit.js'
 import { setSsrpMode, assertPublicUrl, fetchGuarded } from './core/net.js'
+import { proactiveState } from './core/proactive.js'
 import { BUILTINS } from './modules/index.js'
 import { createOutboundPolicy } from './chat/outbound-policy.js'
 import { createPurposePolicy, createSharedBudget } from './features/proactive-policy.js'
@@ -455,7 +456,7 @@ export function apply(ctx) {
           const model = m.id || m.model
           out.push({ provider, model, name: m.name || model, reasoning: await modelReasoning(ctx, provider, model), vision: await modelVision(ctx, provider, model) })
         }
-      } catch (error) {}
+      } catch (error) { log.debug(`模型列表：${provider} 这一组没列出来：`, error.message) }
     }
     if (out.length) modelCache = out
     return out
@@ -564,11 +565,12 @@ export function apply(ctx) {
         res.setHeader?.('vary', 'accept-encoding')
       }
       res.end?.(payload)
-    } catch (error) {}
+    } catch (error) { /* 头已经发出去了，再写失败也没法补救 */ }
   }
   const readBody = async (req) => {
     let s = ''
-    try { for await (const c of req) s += c } catch (error) {}
+    // 请求体读一半断了：能读多少算多少，下面 JSON.parse 失败会当空对象
+    try { for await (const c of req) s += c } catch (error) { /* 见上 */ }
     try { return JSON.parse(s || '{}') } catch (error) { return {} }
   }
   /** 原样读请求体（上传大文件用），超过 max 字节就报错。 */
@@ -755,7 +757,8 @@ export function apply(ctx) {
     path: PREFIX, // DSH 按「路径 = 前缀 或 以 前缀/ 开头」匹配，前缀本身不带结尾的 /
     handler: (req, res) => answer(req, res, () => {
       let path = ''
-      try { path = new URL(req.url, 'http://x').pathname } catch (error) {}
+      // 解析不了就当空路径：mods.handle 会返回「这个功能没开」
+      try { path = new URL(req.url, 'http://x').pathname } catch (error) { /* 见上 */ }
       // 【复审 2·P1-2】模块 prefix 路由也过 CSRF：实测本机 socket + 恶意 Origin 能跨站打
       // POST /aurabot/api/heybox/run、/ext/phone/run 等无 token 的模块路由（真实触发逛/ADB）。
       // 模块路由有自己的 Host 闸与鉴权，但同样缺跨站防护；桌宠 native 客户端不带 Origin，
@@ -1036,7 +1039,7 @@ export function apply(ctx) {
   ctx.effect(() => {
     let off = null
     try { off = ctx.on('tools/pre-execute', (exec, next) => dangerGuard.preExecute(exec, next)) } catch (error) { log.debug('挂危险命令确认失败：', error.message) }
-    return () => { try { if (typeof off === 'function') off() } catch (error) {} }
+    return () => { try { if (typeof off === 'function') off() } catch (error) { /* 卸监听失败：宿主自己也会清 */ } }
   }, 'aurabot: 危险命令确认')
 
   // ---------- 自驱引擎审计（P0.5 地基，docs/AUTOTELIC-PLAN.md §4.1）----------
@@ -1255,7 +1258,7 @@ export function apply(ctx) {
       // 她弹选择（ask_user_question）：从工具调用事件里认，答完再撤
       if (event && (event.type === 'tool/call' || event.type === 'tool/result')) noticeQuestion(session, event)
     })
-    return () => { try { if (typeof off === 'function') off() } catch (error) {} }
+    return () => { try { if (typeof off === 'function') off() } catch (error) { /* 卸监听失败：宿主自己也会清 */ } }
   }, 'aurabot: 盯会话')
 
   // ---------- 启动 / 看门狗 ----------
@@ -1266,6 +1269,11 @@ export function apply(ctx) {
     }
     const own = cfg.gateway === 'snowluma' // 接别人的 OneBot 时不启动、不注入 SnowLuma
     const inst = snowluma.detect()
+    // 冻死看护先跑：冻住时 running() 也会失败，先让它重启，别让下面的 autoStart 去硬启第二个实例
+    if (own && cfg.snowluma.watchFreeze) {
+      const w = await snowluma.watchFreeze()
+      if (w && w.restarted) log.info('SnowLuma 冻死已自动处理：', w.message)
+    }
     if (own && inst.installed && cfg.snowluma.autoStart && !(await snowluma.running())) {
       const r = await snowluma.start()
       log.info('SnowLuma：', r.message)
@@ -1305,7 +1313,8 @@ export function apply(ctx) {
     if (!running) return null
     if (Date.now() - consentCache.at < 30_000) return consentCache.value
     let value = null
-    try { value = !(await snowluma.agreements()).consentRequired } catch (error) {}
+    // 查不到协议状态 = 不知道（null），下面按「不能发」处理
+    try { value = !(await snowluma.agreements()).consentRequired } catch (error) { /* 见上 */ }
     consentCache = { at: Date.now(), value }
     return value
   }
@@ -1318,7 +1327,7 @@ export function apply(ctx) {
       try {
         const info = await onebot.call('get_login_info', {}, { timeoutMs: 5000 })
         login = { uin: String(info?.user_id ?? ''), nickname: info?.nickname || '' }
-      } catch (error) {}
+      } catch (error) { log.debug('取登录信息失败（只是不填名字）：', error.message) }
     }
     const diary = use('diary')
     const memory = use('memory')
@@ -1341,6 +1350,7 @@ export function apply(ctx) {
       qzoneSocial: use('qzone-social')?.state?.() ?? null,
       // P3：今日次数改读目的引擎（主动搭话已并入 purpose；speakup 策略源不再注册）
       speakUp: use('purpose')?.state?.() ?? { count: 0 },
+      proactive: proactiveOverview(),
       purpose: purposeOverview(),
       pet: petStatus(),
       memory: { lastConsolidate: memory?.lastConsolidate?.() ?? 0 },
@@ -1396,6 +1406,44 @@ export function apply(ctx) {
       dailyMax: Number.isFinite(ext.maxPerDay) ? ext.maxPerDay : (Number.isFinite(sp.maxPerDay) ? sp.maxPerDay : null),
       awakeFrom,
       awakeTo,
+    }
+  }
+  // 「主动开口总闸」聚合：面板顶部状态条用它，一眼看出她现在会不会自己冒出来。
+  // 只管她自己发起的出口；你先说话她照常回（那条路不经过闸门）。
+  // outlets 里 on = 该出口自己的开关是否开着（总闸关着时，前端把它们全部置灰）。
+  function proactiveOverview() {
+    const st = proactiveState(cfg)
+    const ext = cfg.ext || {}
+    const su = cfg.speakUp || {}
+    const sp = use('speakup')?.state?.() ?? { day: '', count: 0, nextAt: 0 }
+    const ps = use('purpose')?.state?.() ?? null
+    const today = new Date().toDateString()
+    const usePurpose = ext.purpose?.enabled === true
+    const h = new Date().getHours()
+    const awakeFrom = Number.isFinite(su.awakeFrom) ? su.awakeFrom : 8
+    const awakeTo = Number.isFinite(su.awakeTo) ? su.awakeTo : 23
+    const awake = awakeTo >= 24 || awakeFrom >= awakeTo ? true : h >= awakeFrom && h < awakeTo
+    const nexts = [Number(sp.nextAt) || 0, Number(ps?.nextFireAt) || 0].filter((t) => t > Date.now())
+    return {
+      enabled: st.enabled,
+      reason: st.reason,
+      hint: st.hint,
+      awake, awakeFrom, awakeTo,
+      todayCount: usePurpose ? Number(ps?.countToday) || 0 : (sp.day === today ? Number(sp.count) || 0 : 0),
+      dailyMax: Number.isFinite(su.maxPerDay) ? su.maxPerDay : null,
+      nextAt: nexts.length ? Math.min(...nexts) : 0,
+      carrier: ext.purpose?.carrier === 'pet' ? 'pet' : 'qq',
+      outlets: [
+        { id: 'speakup', label: '主动搭话', on: su.enabled !== false && !usePurpose },
+        { id: 'purpose', label: '目的引擎', on: usePurpose },
+        { id: 'pet-whisper', label: '桌宠碎碎念', on: ext.pet?.whisperEnabled !== false },
+        { id: 'bili', label: 'B 站刷视频/评论', on: cfg.bili?.enabled === true },
+        { id: 'qzone-social', label: '空间互动', on: cfg.qzoneSocial?.enabled !== false },
+        { id: 'diary', label: '空间日记', on: cfg.diary?.enabled !== false },
+        { id: 'group-interject', label: '群里插话', on: cfg.group?.interjectChance > 0 },
+        { id: 'douyin', label: '抖音', on: cfg.douyin?.enabled === true },
+        { id: 'heybox', label: '小黑盒', on: cfg.heybox?.enabled === true },
+      ],
     }
   }
   const petStatus = () => redactTokens(use('pet')?.status?.() ?? null)
@@ -1524,6 +1572,20 @@ export function apply(ctx) {
     // 「素材打分模型」下拉的选项：DSH 里现有的全部模型（provider/model/name）。
     models: (modelCache || []).map((m) => ({ provider: m.provider, model: m.model, name: m.name || m.model })),
   }))
+
+  // 主动开口总闸：面板状态条上那个开关。只动这一个字段，各出口自己的设置原样保留。
+  route('/proactive/config', async (req) => {
+    const b = await readBody(req)
+    if (typeof b?.enabled !== 'boolean') return { ok: false, message: '要传 enabled: true / false' }
+    setConfig(mergeFromPanel(cfg, { proactive: { enabled: b.enabled } }))
+    log.info(`主动开口总闸：${b.enabled ? '开' : '关'}｜${b.enabled ? '她会主动找你' : '只有你先说话她才回'}`)
+    return {
+      ok: true,
+      proactive: proactiveOverview(),
+      message: b.enabled ? '已打开：她会主动找你了' : '已关闭：她不会主动找你，只有你先说话她才回',
+    }
+  })
+
   route('/panel/purpose/preview', async () => {
     const pu = use('purpose')
     if (typeof pu?.preview !== 'function') return { ok: false, available: false, message: '目的引擎模块没在跑，没法预览' }
@@ -2191,7 +2253,8 @@ export function apply(ctx) {
   })
   route('/changelog', async () => {
     let text = ''
-    try { text = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8') } catch (error) {}
+    // 没打更新说明也不用报错：返回空的 notes
+    try { text = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8') } catch (error) { /* 见上 */ }
     return { ok: true, version: VERSION, notes: changelogSection(text, VERSION) }
   })
   route('/snowluma/login-check', async () => ({ ...(await snowluma.canLogin()), passwordAuto: cfg.snowluma.passwordAuto, running: await snowluma.running() }))
@@ -2883,7 +2946,8 @@ export function apply(ctx) {
     return { ok: true, message: '头像换好了', avatar: avatarInfo() }
   })
   route('/avatar/reset', async () => {
-    try { unlinkSync(AVATAR()) } catch (error) {}
+    // 本来就没有头像文件：删不到也算恢复成功
+    try { unlinkSync(AVATAR()) } catch (error) { /* 见上 */ }
     return { ok: true, message: '恢复成默认头像了', avatar: avatarInfo() }
   })
   route('/avatar/sync-qq', async () => {

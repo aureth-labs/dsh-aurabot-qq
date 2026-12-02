@@ -107,7 +107,6 @@ before(async () => {
 after(async () => {
   fake?.dispose()
   await mock?.close()
-  setTimeout(() => process.exit(0), 200).unref()
 })
 
 test('自己写的模块加载了；同名的替换了内置的；关掉的内置模块没在跑', async () => {

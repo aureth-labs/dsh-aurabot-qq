@@ -18,6 +18,7 @@ import { isSessionBackoff } from '../chat/session-backoff.js'
 import { followUpHint } from '../features/memory.js'
 import { selfName, selfNames, personaDataDir, personaNow } from '../persona/personas.js'
 import { normalizeSelection } from '../chat/chat-model.js'
+import { proactiveOn, PROACTIVE_OFF } from '../core/proactive.js'
 import {
   DEFAULT_PURPOSE_CONFIG, PURPOSE_NEEDS, NEED_LABELS,
   normalizePurposeConfig, createPurposeState, normalizePurposeState,
@@ -1128,6 +1129,7 @@ export function createPurpose({ getConfig, setConfig, hub, log, isMuted, mood, m
     const cfg = getConfig()
     const config = purposeConfig(cfg)
     if (!config.enabled || !cfg.ownerQQ) return
+    if (!proactiveOn(cfg)) { log.info?.('目的机制：主动开口总闸已关闭，不排程'); return }
     const ownerConfig = applyPersonaOverrides(config, personaOf(cfg))
     if (!isMuted?.(chatIdOf(cfg)) && !memoryOf()?.dislikes?.(cfg.ownerQQ) && await tickOne(cfg, ownerConfig)) return
     for (const qq of cfg.speakUp?.allow || []) {
@@ -1141,6 +1143,7 @@ export function createPurpose({ getConfig, setConfig, hub, log, isMuted, mood, m
     const cfg = getConfig()
     const config = applyPersonaOverrides(purposeConfig(cfg), personaOf(cfg))
     if (!config.enabled) return { outcome: 'disabled' }
+    if (!proactiveOn(cfg)) return { outcome: PROACTIVE_OFF }
     if (isMuted?.(chatIdOf(cfg))) return { outcome: 'muted' }
     if (memoryOf()?.dislikes?.(cfg.ownerQQ)) return { outcome: 'disliked' }
     if (!cfg.ownerQQ) return { outcome: 'no-owner' }

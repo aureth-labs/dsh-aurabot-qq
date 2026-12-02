@@ -74,7 +74,6 @@ before(async () => {
 after(async () => {
   fake?.dispose()
   await mock?.close()
-  setTimeout(() => process.exit(0), 200).unref()
 })
 
 test('核对期间收到的消息，核对通过后补处理（不丢）', () => {

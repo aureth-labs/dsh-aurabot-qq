@@ -1,13 +1,16 @@
+// [qq-pwsh-fix 2026-11-02] 系统 PATH 里没有 powershell.exe，spawn/execFile 裸名会 ENOENT，改绝对路径。
+const PWSH_EXE = (process.env.SystemRoot || 'C:\\Windows') + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 // SnowLuma 管理：检测主人装好的副本、在后台（不弹窗）启停它、读它的 OneBot 配置、只给机器人号注入。
 //
 // ⚠ SnowLuma 的 EULA 第 5.4 条：把它「并入第三方安装包或通过自动化脚本部署」需要作者书面授权。
 //   所以这里**不下载、不解压、不替主人同意协议**——只管理主人自己下载解压、并在 WebUI 里同意过协议的那一份。
 // ⚠ 永远不开 hookAutoLoad；注入前按 /api/processes 返回的 account.uin 核对，只注入机器人号。
 
-import { spawn, execFile } from 'node:child_process'
+import { spawn, execFile, execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import net from 'node:net'
 import { registerSecret } from '../core/redact.js'
 import { classifyQqVersion } from './qq-version.js'
@@ -85,6 +88,285 @@ async function oldQqProcesses() {
 }
 
 export const DOWNLOAD_PAGE = 'https://github.com/SnowLuma/SnowLuma/releases/latest'
+
+// [ownership 2026-11-03] SnowLuma 必须活得跟 DSH 一样长：DSH 一退（关窗、崩溃、任务管理器强杀、Ctrl+C）
+// 它就跟着退，不能留孤儿继续挂 QQ。按"宿主怎么死"分工，四道保险：
+//   1) 正常退出 / Ctrl+C / app.quit → process 退出钩子，同步 taskkill /T 杀整棵树
+//      （SnowLuma 自己是 launcher + worker 两层，只杀主 pid 会留下 worker 孤儿）；
+//   2) 被 TerminateProcess 硬杀 / 崩溃 → 独立 PowerShell 看门狗进程（默认 3 秒一验），
+//      宿主 pid 消失就替宿主杀树；宿主 pid 被系统复用给别的进程时靠"出生时间"认出来，不会误判成活；
+//   3) 插件被停用 / 卸载 → dispose() 同步杀树，顺手把看门狗也收走（不然看门狗会等宿主死才动）；
+//   4) 上一版留下的孤儿（老代码只 kill 不 kill /T，worker 会挂着）→ 看门狗补杀：
+//      同目录跑 index.mjs 的 node.exe 一并清掉。
+// ⚠ 看门狗脚本只写 ASCII：Windows PowerShell 5.1 读无 BOM 的 UTF-8 会按 GBK 解释，中文注释乱码有解析风险。
+const TASKKILL_EXE = (process.env.SystemRoot || 'C:\\Windows') + '\\System32\\taskkill.exe'
+const TASKLIST_EXE = (process.env.SystemRoot || 'C:\\Windows') + '\\System32\\tasklist.exe'
+
+/**
+ * 同步读进程名（30~50ms）。只用来给退出钩子的 "killTreeSync" 做一次防误杀校验：
+ * 名单里的 pid 万一早就死了、又被系统复用给别的进程（例如记事本），不能连它一起杀。
+ */
+function procNameSync(pid) {
+  try {
+    const out = execFileSync(TASKLIST_EXE, ['/FI', `PID eq ${Number(pid) || 0}`, '/NH', '/FO', 'CSV'], { windowsHide: true, encoding: 'utf8' })
+    const m = String(out).match(/^"([^"]+)"/m)
+    return m ? m[1].toLowerCase() : ''
+  } catch (error) {
+    return ''
+  }
+}
+
+/** 长得像 SnowLuma / 宿主的进程吗（node.exe、electron、DeepSeek Harness.exe）。 */
+function looksLikeOurs(pid) {
+  const name = procNameSync(pid)
+  if (!name) return false // 读不到就当不是（宁可不杀，也不误杀）
+  return /node|electron|deepseek|powershell/i.test(name)
+}
+
+/** 同步按 pid 递归杀进程树。只用于退出钩子（那里只能跑同步代码）。 */
+export function killTreeSync(pid) {
+  const p = Number(pid) || 0
+  if (!p || p === process.pid) return
+  if (!looksLikeOurs(p)) return
+  try {
+    execFileSync(TASKKILL_EXE, ['/PID', String(p), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+  } catch (error) {}
+}
+
+/** 异步版：面板上停止 / 冻死重启这些地方用，别卡住事件循环。 */
+export function killTree(pid) {
+  const p = Number(pid) || 0
+  if (!p || p === process.pid) return Promise.resolve()
+  return new Promise((res) => {
+    execFile(TASKKILL_EXE, ['/PID', String(p), '/T', '/F'], { windowsHide: true }, () => res())
+  })
+}
+
+// 该跟着宿主一起死的 SnowLuma 根 pid；LIVE_KEEPERS: botPid -> 看门狗 pid
+const LIVE_BOTS = new Set()
+const LIVE_KEEPERS = new Map()
+
+let exitHookReady = false
+function armExitHook() {
+  if (exitHookReady) return
+  exitHookReady = true
+  const bye = () => {
+    for (const k of LIVE_KEEPERS.values()) {
+      try {
+        execFileSync(TASKKILL_EXE, ['/PID', String(k), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      } catch (error) {}
+    }
+    LIVE_KEEPERS.clear()
+    for (const p of LIVE_BOTS) killTreeSync(p)
+    LIVE_BOTS.clear()
+  }
+  process.on('exit', bye)
+  // 信号来了只清机器人，进程要不要退交给宿主自己的处理器决定
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    try {
+      process.on(sig, () => bye())
+    } catch (error) {}
+  }
+  // 注意：不挂 window-all-closed / before-quit —— DSH 关窗但进程留在后台托盘时，
+  // 机器人继续跑是主人要的；真退出（app.quit、进程消失）由 exit 钩子和看门狗接管。
+}
+
+// 看门狗脚本：宿主没了就把 SnowLuma 整棵树杀掉；SnowLuma 自己先没了就自己退。
+// 全 ASCII，见上面的编码说明。
+const KEEPER_NAME = '.aurabot-keeper.ps1'
+const KEEPER_SCRIPT = String.raw`param([int]$BotPid, [string]$HostPids = '', [string]$BotDir = '', [int]$IntervalSec = 3)
+$ErrorActionPreference = 'SilentlyContinue'
+$tk = "$env:SystemRoot\System32\taskkill.exe"
+$hostId = @()
+foreach ($s in ($HostPids -split ',')) {
+  $n = 0
+  if ([int]::TryParse($s.Trim(), [ref]$n) -and $n -gt 0) { $hostId += $n }
+}
+if ($BotPid -le 0 -or $hostId.Count -eq 0) { exit 1 }
+# 记下宿主进程的出生时间：pid 被系统复用给别的进程时出生时间会变，那也算宿主已经死了
+$born = @{}
+foreach ($h in $hostId) {
+  $p = Get-Process -Id $h
+  if ($p) { $born[$h] = $p.StartTime.ToFileTimeUtc() }
+}
+function Stop-Bot {
+  & $tk /PID $BotPid /T /F | Out-Null
+  Start-Sleep -Milliseconds 300
+  if ($BotDir -ne '') {
+    # 兜底：launcher 先没时 worker 会变孤儿，按命令行再清一遍同目录的 index.mjs
+    $needle = ($BotDir.TrimEnd('\') + '\index.mjs').ToLower()
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($needle) } | ForEach-Object { & $tk /PID $_.ProcessId /T /F | Out-Null }
+  }
+}
+$botBorn = $null
+$b0 = Get-Process -Id $BotPid
+if ($b0) { $botBorn = $b0.StartTime.ToFileTimeUtc() }
+while ($true) {
+  Start-Sleep -Seconds $IntervalSec
+  $b = Get-Process -Id $BotPid
+  if (-not $b) { exit 0 }
+  # bot 的 pid 被系统复用给别的进程：那这个 bot 早就没了，收工（别乱杀不相干的东西）
+  if ($null -ne $botBorn) {
+    if ($b.StartTime.ToFileTimeUtc() -ne $botBorn) { exit 0 }
+  }
+  foreach ($h in $hostId) {
+    $p = Get-Process -Id $h
+    if (-not $p) { Stop-Bot; exit 0 }
+    if ($born.ContainsKey($h)) {
+      if ($p.StartTime.ToFileTimeUtc() -ne $born[$h]) { Stop-Bot; exit 0 }
+    }
+  }
+}
+`
+
+/** 确保看门狗脚本落盘（优先放 SnowLuma 目录的上一层，插件更新不会覆盖掉它；写不进去就退到临时目录）。 */
+export function ensureKeeperScript(snowlumaDir) {
+  const want = KEEPER_SCRIPT
+  const tries = []
+  try {
+    const near = String(snowlumaDir || '').trim()
+    if (near) tries.push(join(dirname(near), KEEPER_NAME))
+  } catch (error) {}
+  try {
+    tries.push(join(tmpdir(), KEEPER_NAME))
+  } catch (error) {}
+  for (const file of tries) {
+    try {
+      let have = ''
+      try {
+        have = readFileSync(file, 'utf8')
+      } catch (error) {}
+      // 内容对不上就重写：老版本的看门狗脚本（带 12 小时自杀、不校验 pid 复用）必须换掉
+      if (have !== want) writeFileSync(file, want, 'utf8')
+      return file
+    } catch (error) {}
+  }
+  return ''
+}
+
+/**
+ * 收拾别人留下的看门狗：插件升级、DSH 重启都会在进程表里留一个盯着同一个 bot 的旧看门狗，
+ * 它记的宿主 pid 早就不存在了，留着就是一颗"随时把机器人杀掉"的雷。只清盯着同一个 bot 的那些。
+ */
+function reapStaleKeepers(botPid) {
+  const pid = Number(botPid) || 0
+  if (!pid) return
+  const mine = Number(LIVE_KEEPERS.get(pid)) || 0
+  const script = [
+    `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'"`,
+    `| Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${KEEPER_NAME}') -and $_.CommandLine -match ('-BotPid\\s+${pid}(\\s|$)') }`,
+    '| ForEach-Object { $_.ProcessId }',
+  ].join(' ')
+  try {
+    const out = execFileSync(PWSH_EXE, ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, encoding: 'utf8', timeout: 8000 })
+    for (const s of String(out).split(/\s+/)) {
+      const kp = Number(s) || 0
+      if (!kp || kp === mine || kp === process.pid) continue
+      try {
+        execFileSync(TASKKILL_EXE, ['/PID', String(kp), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      } catch (error) {}
+    }
+  } catch (error) {}
+}
+
+/** 起一个看门狗盯住这次启动的 SnowLuma，返回看门狗 pid（0 = 没起来，只剩退出钩子兜底）。 */
+export function spawnKeeper({ botPid, dir }) {
+  const pid = Number(botPid) || 0
+  if (!pid) return 0
+  // 宿主链路：插件所在进程 + 它的父进程（Electron 主进程）。任一层消失都算 DSH 死了。
+  const hosts = []
+  const add = (v) => {
+    const n = Number(v) || 0
+    if (n > 0 && n !== pid && !hosts.includes(n)) hosts.push(n)
+  }
+  add(process.pid)
+  add(process.ppid)
+  if (!hosts.length) return 0
+  // 同一个 bot 已经有看门狗就换掉，别叠两个
+  const old = LIVE_KEEPERS.get(pid)
+  if (old) {
+    try {
+      execFileSync(TASKKILL_EXE, ['/PID', String(old), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    } catch (error) {}
+    LIVE_KEEPERS.delete(pid)
+  }
+  const file = ensureKeeperScript(dir)
+  if (!file || !existsSync(file)) return 0
+  reapStaleKeepers(pid)
+  try {
+    const k = spawn(
+      PWSH_EXE,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file,
+        '-BotPid', String(pid), '-HostPids', hosts.join(','), '-BotDir', String(dir || '')],
+      // ⚠ 不能 detached：libuv 在 Windows 上给 detached 子进程加 DETACHED_PROCESS，
+      // powershell.exe 在没有控制台时直接退 0、脚本一行都不执行（实测），看门狗等于不存在。
+      // 不用 detached 也不影响兜底：Windows 不会因为父进程死就带走子进程，宿主被强杀时看门狗照样活着干活。
+      { windowsHide: true, stdio: 'ignore' },
+    )
+    k.unref()
+    const kp = k.pid || 0
+    if (!kp) return 0
+    LIVE_KEEPERS.set(pid, kp)
+    k.on('exit', () => {
+      if (LIVE_KEEPERS.get(pid) === kp) LIVE_KEEPERS.delete(pid)
+    })
+    return kp
+  } catch (error) {
+    return 0
+  }
+}
+
+/** 把这个 SnowLuma 挂到宿主身上：进退出钩子的名单 + 派看门狗。 */
+export function claimBot(botPid, dir) {
+  const pid = Number(botPid) || 0
+  if (!pid) return 0
+  LIVE_BOTS.add(pid)
+  armExitHook()
+  return spawnKeeper({ botPid: pid, dir })
+}
+
+/**
+ * 从监听端口的进程往上找到 launcher 根。SnowLuma 是 launcher + worker 两层
+ * （`node.exe ./index.mjs` 再拉起 `node.exe <dir>\index.mjs`），杀要杀根，不然 worker 会变孤儿。
+ */
+export function findRootPid(pid) {
+  const p = Number(pid) || 0
+  if (!p) return Promise.resolve(0)
+  const script = [
+    `$cur = ${p}`,
+    'for ($i = 0; $i -lt 5; $i++) {',
+    '  $c = Get-CimInstance Win32_Process -Filter "ProcessId=$cur"',
+    '  if (-not $c) { break }',
+    '  $par = [int]$c.ParentProcessId',
+    '  if ($par -le 0 -or $par -eq $cur) { break }',
+    '  $q = Get-CimInstance Win32_Process -Filter "ProcessId=$par"',
+    '  if (-not $q) { break }',
+    '  $line = "$($q.ExecutablePath) $($q.CommandLine)"',
+    "  if ($line -notmatch 'snowluma') { break }",
+    '  $cur = $par',
+    '}',
+    '$cur',
+  ].join('\n')
+  return new Promise((res) => {
+    execFile(PWSH_EXE, ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true }, (e, so) => {
+      res(Number(String(so || '').trim()) || p)
+    })
+  })
+}
+
+/** 松手：这个 SnowLuma 不该再跟着宿主死了（已经自己停了 / 要被重启）。 */
+export function releaseBot(botPid) {
+  const pid = Number(botPid) || 0
+  if (!pid) return
+  LIVE_BOTS.delete(pid)
+  const k = LIVE_KEEPERS.get(pid)
+  if (k) {
+    LIVE_KEEPERS.delete(pid)
+    try {
+      execFileSync(TASKKILL_EXE, ['/PID', String(k), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    } catch (error) {}
+  }
+}
 
 function readJsonSafe(file) {
   try {
@@ -257,6 +539,8 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
   let tokenPw = ''
   let lastAttach = { at: 0, ok: false, message: '' }
   let lowIntegrity = false
+  let freezeFails = 0 // 冻死看护：连续探活失败次数
+  let lastRestart = 0 // 上次自动重启的时间（5 分钟内不重复折腾）
   // 认不出号、靠事后核对才注入的进程：{ pid, at }；核对发现不是机器人号的进程 pid 记进 rejected，以后不再碰
   let pendingVerify = null
   const rejected = new Set()
@@ -318,6 +602,26 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     }
   }
 
+  /**
+   * 接管一个已经在跑的 SnowLuma（上一代 DSH 留下的、或主人自己手动开的）：找到它的根 pid，
+   * 同样挂上退出钩子和看门狗，这样它也会在 DSH 退出时一起退。
+   * 只接管「配置目录里那份」（findRunningPid 会校验路径），别人的进程一律不碰。
+   */
+  async function adoptRunning({ findRunningPid: probeFindRunningPid } = {}) {
+    let pid = 0
+    try {
+      pid = await (probeFindRunningPid || findRunningPid)()
+    } catch (error) {}
+    if (!pid) {
+      log.debug('有个 SnowLuma 在跑，但不是配置目录里那份，不接管（它不归 DSH 管）')
+      return 0
+    }
+    const root = await findRootPid(pid)
+    const keeper = claimBot(root, cfg().dir)
+    log.info(`已接管正在跑的 SnowLuma（pid ${root}）${keeper ? '，看门狗已就位' : '，只有退出钩子兜底'}：DSH 一退它就跟着退`)
+    return root
+  }
+
   async function start({ probe = {} } = {}) {
     // probe 只给测试注入：生产调用 start() 用真实的端口/网关探针
     const probeRunning = probe.running || running
@@ -327,13 +631,18 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     const spawnChild = probe.spawn || spawn
     const inst = detectInstall(cfg().dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
-    if (await probeRunning()) return { ok: true, message: 'SnowLuma 已经在运行' }
+    if (await probeRunning()) {
+      // 已经在跑：能接管就接管（挂看门狗 + 退出钩子），否则至少提示一句
+      const adopted = await adoptRunning(probe)
+      return { ok: true, message: adopted ? `SnowLuma 已经在运行（已接管 pid ${adopted}，DSH 退出会一起退）` : 'SnowLuma 已经在运行' }
+    }
     // 上一轮 DSH 退出时 SnowLuma 可能还没退干净：先看网关/端口，别在端口没释放时硬启
     // （硬启会 bind 失败，变成"WebUI 起来了但 OneBot 没监听"，之后所有消息都发不出去）
     // ⚠ botQQ 在配置顶层（snowluma 段里没有），这里要和 endpoint() 用同一个来源
     const ep = readOneBotEndpoint(cfg().dir, getConfig().botQQ)
     if (await probeGatewayHealthy(ep)) {
       log.info('检测到还活着的 SnowLuma 网关，直接复用（不再启动第二个实例）')
+      await adoptRunning()
       return { ok: true, message: 'SnowLuma 已经在跑（直接复用）' }
     }
     const hp = endpointHostPort(ep.httpUrl)
@@ -344,6 +653,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
       const freed = await probeWaitPortFree(hp, { timeoutMs: 20000 })
       if (await probeGatewayHealthy(ep)) {
         log.info('端口释放后网关已经有响应，直接复用')
+        await adoptRunning()
         return { ok: true, message: 'SnowLuma 已经在跑（直接复用）' }
       }
       if (shouldRefuseStart({ portOpen: true, portFree: freed, gatewayHealthy: false })) {
@@ -383,6 +693,8 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
       return { ok: false, message: `启动失败：${error.message}` }
     }
     childPid = child.pid || 0
+    // 归属绑定：这个 pid 进退出钩子名单，另派一个看门狗盯着 —— DSH 怎么死它都跟着死
+    const keeperPid = claimBot(childPid, inst.dir)
     const relay = (buf) => {
       // 首次启动 SnowLuma 会在控制台打印初始密码：凭据相关的行一律不进日志
       for (const line of String(buf).split(/\r?\n/)) {
@@ -409,7 +721,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
       child = null
       childPid = 0
     })
-    log.info(`已在后台启动 SnowLuma（pid ${childPid}，不弹窗口）`)
+    log.info(`已在后台启动 SnowLuma（pid ${childPid}，不弹窗口）${keeperPid ? `，看门狗 ${keeperPid}` : '（看门狗没起来，只有退出钩子兜底）'}`)
     for (let i = 0; i < 30; i++) {
       await new Promise((r) => setTimeout(r, 1000))
       if (await probeRunning()) return { ok: true, message: '已启动' }
@@ -420,9 +732,12 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
 
   function stop() {
     if (!child) return { ok: false, message: '不是插件启动的 SnowLuma（或已经停了），请在它自己的窗口里关' }
-    try {
-      child.kill()
-    } catch (error) {}
+    const pid = childPid
+    child = null
+    childPid = 0
+    // 先松手再杀：顺序反了的话看门狗会以为宿主把它杀了、又去补杀一遍
+    releaseBot(pid)
+    killTree(pid)
     return { ok: true, message: '已停止' }
   }
 
@@ -557,7 +872,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     const line = out.split(/\r?\n/).find((l) => new RegExp(`127\\.0\\.0\\.1:${port()}\\s+\\S+\\s+LISTENING`).test(l))
     const pid = Number(line ? line.trim().split(/\s+/).pop() : 0)
     if (!pid) return 0
-    const path = await new Promise((res) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).Path`], { windowsHide: true }, (e, so) => res(String(so || '').trim())))
+    const path = await new Promise((res) => execFile(PWSH_EXE, ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).Path`], { windowsHide: true }, (e, so) => res(String(so || '').trim())))
     return path.toLowerCase().startsWith(inst.dir.toLowerCase()) ? pid : 0
   }
 
@@ -569,11 +884,19 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     const inst = detectInstall(cfg().dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
     if (child) {
-      try { child.kill() } catch (error) {}
+      const pid = childPid
+      child = null
+      childPid = 0
+      releaseBot(pid)
+      await killTree(pid)
     } else if (await running()) {
       const pid = await findRunningPid()
       if (!pid) return { ok: false, message: '有一个 SnowLuma 在运行，但不是配置目录里那份，没法替你重置' }
-      try { process.kill(pid) } catch (error) { return { ok: false, message: '停不掉正在运行的 SnowLuma：' + error.message } }
+      // 杀要杀 launcher 根，只杀 worker 会留下外层进程占着端口
+      const root = await findRootPid(pid)
+      releaseBot(pid)
+      releaseBot(root)
+      await killTree(root)
     }
     for (let i = 0; i < 20 && (await running()); i++) await new Promise((r) => setTimeout(r, 500))
     try { unlinkSync(join(inst.dir, 'config', 'webui.json')) } catch (error) {}
@@ -616,12 +939,46 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     }
   }
 
+  /**
+   * 冻死看护：SnowLuma 的已知 bug 是「发消息时整个进程卡死」——进程还在、QQ 也占着，
+   * 但 WebUI(5099) 和 OneBot(3000/3001) 全不响应，只能重启。表现就是「她突然彻底不理人」。
+   *
+   * 只对插件自己启动的那份动手（child 存在），连续 2 次探活失败（约 60 秒）才重启，
+   * 5 分钟内最多重启一次。别人手动开的 SnowLuma 一律不碰。
+   */
+  async function watchFreeze() {
+    if (!cfg().watchFreeze) return { ok: true, skipped: '冻死看护关着' }
+    if (!child) return { ok: true, skipped: '不是插件启动的实例' }
+    if (await running()) { freezeFails = 0; return { ok: true } }
+    freezeFails++
+    if (freezeFails < 2) return { ok: true, pending: freezeFails }
+    if (Date.now() - lastRestart < 5 * 60_000) return { ok: false, message: '刚重启过，先观察一会儿' }
+    lastRestart = Date.now()
+    freezeFails = 0
+    const pid = childPid
+    log.warn(`SnowLuma 控制台连续两次没响应（pid ${pid}），判它冻死了，自动重启`)
+    child = null
+    childPid = 0
+    releaseBot(pid)
+    await killTree(pid)
+    await new Promise((r) => setTimeout(r, 3000))
+    if (await running()) {
+      // 温和 kill 没反应：整棵树强杀，不然 worker 占着端口起不来
+      await killTree(pid)
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+    const r = await start()
+    log.info('SnowLuma 自动重启：', r.message)
+    return { ok: r.ok, restarted: true, message: r.message }
+  }
+
   return {
     detect: () => detectInstall(cfg().dir),
     /** 版本兼容性：面板据此提示升级（见 ./compat.js） */
     compat: () => snowlumaCompat(detectInstall(cfg().dir).version),
     endpoint: () => readOneBotEndpoint(cfg().dir, getConfig().botQQ),
     running,
+    watchFreeze,
     start,
     stop,
     processes,
@@ -649,8 +1006,16 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     },
     webuiUrl: () => base() + '/',
     dispose() {
-      // DSH 退出时连带停掉自己启动的 SnowLuma
-      try { child?.kill() } catch (error) {}
+      // 插件被停用 / DSH 要退出：整棵 SnowLuma 树一起收，看门狗也收掉（不然它要等宿主死才动）
+      const pid = childPid
+      child = null
+      childPid = 0
+      // 先杀树再松手：releaseBot 会把 pid 从 LIVE_BOTS 摘掉，先摘就永远杀不到它了（原来就是这顺序，等于漏杀）
+      if (pid) killTreeSync(pid)
+      for (const p of LIVE_BOTS) killTreeSync(p)
+      LIVE_BOTS.clear()
+      for (const k of LIVE_KEEPERS.values()) killTreeSync(k)
+      LIVE_KEEPERS.clear()
     },
   }
 }

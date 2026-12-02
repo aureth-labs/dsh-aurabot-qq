@@ -3,6 +3,7 @@
 
 import { dataDir, readJson, writeJson } from '../core/store.js'
 import { isPeak } from '../core/offpeak.js'
+import { proactiveOn } from '../core/proactive.js'
 import { createBiliApi, findVideoId, parseCookie } from './api.js'
 import { loginSessionKey, recoverLoginPause } from './login-pause.js'
 import { isSessionBackoff } from '../chat/session-backoff.js'
@@ -496,6 +497,7 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
     const c = g.bili
     if (!g.enabled || !c.enabled || hub.systemSessionCooldown?.('bili')) return
     if (!inHourWindow(Date.now(), g.speakUp.awakeFrom, g.speakUp.awakeTo)) return
+    if (!proactiveOn(g)) return // 主动开口总闸关着：不刷、不评论、不分享
     const s = today(load())
     // 只在谷时刷：峰时跳过整个定时流程（刷视频 + 看回复），把原因记进状态给面板看，不占额度
     const skipReason = offpeakSkipReason(g)

@@ -94,8 +94,11 @@ export function pickEvict(items) {
   return pool.slice().sort((a, b) => (a.uses || 0) - (b.uses || 0) || (a.lastUsed || a.at || 0) - (b.lastUsed || b.at || 0))[0]
 }
 
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
 export function createStickerStore({ dsh, getConfig, onebot, log }) {
   const recent = [] // 每小时限额
+  const dayCount = { day: '', n: 0 } // 网上找表情的日限额（防刷）
 
   /** NapCat 的 add_custom_face 接收已落盘的表情文件路径。 */
   async function addToQQ(localPath, label) {
@@ -497,5 +500,118 @@ export function createStickerStore({ dsh, getConfig, onebot, log }) {
     return { ok: true, total: queue.length, started: true, status: captionStatus(), message: `开始给 ${queue.length} 张表情起名字（后台跑，可以关掉面板）` }
   }
 
-  return { importFromQQ, collect, addFromBuffer, saveFromSegment, remove, removeMany, rename, segmentFor, markUsed, trim, captionLibrary, captionStatus, captionCancel, captionTargets, dispose, library: loadLibrary, match: (q) => matchSticker(loadLibrary().items, q), pickForReply: (t) => pickForReply(loadLibrary().items, t) }
+  return { importFromQQ, collect, addFromBuffer, saveFromSegment, remove, removeMany, rename, segmentFor, markUsed, trim, searchOnline, captionLibrary, captionStatus, captionCancel, captionTargets, dispose, library: loadLibrary, match: (q) => matchSticker(loadLibrary().items, q), pickForReply: (t) => pickForReply(loadLibrary().items, t) }
+  /**
+   * 上网找表情：Bing 图片搜索只要小图（长边 64~520）→ 提取原图地址 → 下载 → 尺寸复核 → 入库存（from:'web'）。
+   * 不靠任何付费 API；Bing 的图片搜索结果是公开的 HTML，直接解析 murl 字段。
+   */
+  async function searchOnline(keyword, { count = 6 } = {}) {
+    const q = String(keyword || '').trim().slice(0, 30)
+    if (!q) return { ok: false, reason: '要给个关键词' }
+    const cfg = getConfig().stickers
+    const lib = loadLibrary()
+    const room = cfg.maxLibrary - lib.items.length
+    if (room <= 0) return { ok: false, reason: `表情库满了（上限 ${cfg.maxLibrary} 张），先删几张再来` }
+    const today = new Date().toISOString().slice(0, 10)
+    if (dayCount.day !== today) { dayCount.day = today; dayCount.n = 0 }
+    const quota = 30
+    if (dayCount.n >= quota) return { ok: false, reason: `今天已经从网上找了 ${dayCount.n} 张，够多了` }
+    const want = Math.min(Math.max(1, Number(count) || 6), room, quota - dayCount.n, 12)
+
+    // 用主搜索页而不是 async 端点：async 只吐 8~15 条，主页能给满 35 条 turl
+    const url = 'https://cn.bing.com/images/search?q=' + encodeURIComponent(q + ' 表情包') +
+      '&qft=' + encodeURIComponent('+filterui:imagesize-custom_64_520_64_520') + '&form=IRFLTR&first=1'
+    let html = ''
+    try {
+      const res = await fetch(url, {
+        headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9', referer: 'https://www.bing.com/images/search?q=' + encodeURIComponent(q + ' 表情包') },
+        signal: AbortSignal.timeout(15000),
+      })
+      if (res.ok) html = await res.text()
+    } catch (error) {
+      return { ok: false, reason: '搜索失败了：' + error.message }
+    }
+    if (!html) return { ok: false, reason: '搜索没返回内容' }
+
+    // 只取 turl（Bing 自己的缩略图 CDN）：原图 murl 多半落在各站的防盗链上，实测 403 一片；
+    // turl 换成 th.bing.com 之后没有防盗链，还能用 w/h 把图压到 400px，正好过 stickerSizeOk
+    const urls = []
+    const seen = new Set()
+    for (const re of [/turl&quot;:&quot;(https?:.*?)&quot;/g, /"turl":"(https?:.*?)"/g]) {
+      for (const m of html.matchAll(re)) {
+        const raw = m[1].replace(/\\\//g, '/').replace(/&amp;/g, '&')
+        let u
+        try {
+          const x = new URL(raw)
+          x.protocol = 'https:'
+          x.host = 'th.bing.com' // ts*.mm.bing.net 连通性差（一半请求直接失败），一律改走主域名
+          x.searchParams.set('w', '400')
+          x.searchParams.set('h', '400')
+          x.searchParams.set('c', '7') // 裁成正方形，宽高比天然合格
+          u = x.toString()
+        } catch (error) {
+          continue
+        }
+        if (seen.has(u)) continue
+        seen.add(u)
+        urls.push(u)
+      }
+    }
+    if (!urls.length) return { ok: false, reason: `没搜到「${q}」的图，换个说法再试` }
+
+    const added = []
+    let skipped = 0
+    let failed = 0
+    for (const u of urls) {
+      if (added.length >= want) break
+      let buf
+      try {
+        buf = await fetchImage(u, { maxBytes: 1.5 * 1024 * 1024, timeoutMs: 12000 })
+      } catch (error) {
+        failed++
+        continue
+      }
+      const mime = mimeOf(buf)
+      if (!mime.startsWith('image/')) { failed++; continue }
+      const { width, height } = imageSize(buf)
+      if (!stickerSizeOk({ width, height, bytes: buf.length })) { skipped++; continue }
+      const r = await addFromBuffer(buf, { from: 'web', toQQ: !getConfig().dryRun })
+      if (r.ok && !r.existed) { added.push(r.item); dayCount.n++ } else skipped++
+    }
+    await trim()
+
+    // 后台起名，不挡工具返回
+    if (added.length && cfg.caption) {
+      ;(async () => {
+        for (const it of added) {
+          let buf
+          try { buf = readFileSync(stickerPath(it)) } catch (error) { continue }
+          const { name, tags } = await caption(buf, mimeOf(buf), '')
+          const l = loadLibrary()
+          const x = l.items.find((i) => i.md5 === it.md5)
+          if (!x || x.name) continue
+          x.name = name || '表情'
+          if (tags.length) x.tags = tags
+          saveLibrary(l)
+          if (x.emojiId && x.name) {
+            try { await onebot.call('modify_custom_face', { emoji_id: x.emojiId, desc: x.name.slice(0, 20) }) } catch (error) { log.warn('写回 QQ 备注失败：', error.message) }
+          }
+        }
+      })().catch((error) => log.warn('给网上找的表情起名出错：', error.message))
+    }
+
+    log.info(`网上找表情「${q}」：收 ${added.length} 张（试了 ${urls.length} 个链接，跳过 ${skipped}，失败 ${failed}）`)
+    return {
+      ok: true,
+      added: added.length,
+      skipped,
+      failed,
+      total: urls.length,
+      message: added.length
+        ? `从网上收了 ${added.length} 张（看了 ${urls.length} 个链接${skipped ? `，${skipped} 张太大或重复` : ''}${failed ? `，${failed} 张下不来` : ''}）。名字在后台慢慢起。`
+        : `看了 ${urls.length} 个链接，没有一张尺寸像表情的，换个词再找`,
+      items: added.map((i) => ({ md5: i.md5, name: i.name, width: i.width, height: i.height })),
+    }
+  }
+
 }
