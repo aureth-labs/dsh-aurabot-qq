@@ -6143,7 +6143,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h('a', { key: 'k2', href: 'https://console.volcengine.com/speech/new/setting/apikeys?projectName=default', target: '_blank', rel: 'noreferrer' }, 'API Key'),
           '（别的服务的 Key 不通用）、',
           h('a', { key: 'o2', href: 'https://console.volcengine.com/speech/app', target: '_blank', rel: 'noreferrer' }, '开通管理'),
-          '（预置音色开通「语音合成大模型」，复刻音色开通相应版本的「声音复刻」，并确保 Key 有权使用该音色）。'),
+          '（新账号要在「语音合成大模型」那一项点开通，开通后等几分钟生效）。音色也要账号里开通过才能念，报「speaker permission denied」就换一个。',
+          h('div', null, '复刻音色需开通相应版本的「声音复刻」，并确保 API Key 有权使用该音色。')),
       ]
     }
 
