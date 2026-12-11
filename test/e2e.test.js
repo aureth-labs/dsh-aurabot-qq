@@ -285,10 +285,11 @@ test('群聊点名轮：开启 groupSteer 且还在跑时再被 @，直接 steer
   const sentBefore = sentTo('group', '555').length
   const startedBefore = slowTaskEntered
   const at = (t) => [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' ' + t } }]
+  // 先保存配置再启动慢任务：/save 在本机可能耗时超过 1.5s，若放在慢任务后面，
+  // 第二条 @ 到达时原回合可能已经结束，测的就不是 groupSteer 了。
+  await fake.call('/save', { merge: { enabled: true, waitSec: 0.2, maxSec: 2, groupWaitSec: 5, groupMaxSec: 10, groupSteer: true } })
   mock.push(grp('555', OWNER, at('跑个慢任务'), 'xiaoming'))
   await until(() => slowTaskEntered > startedBefore)
-  // 故意把 groupWaitSec 拉大到 5s、保持 waitSec=0.2s：若错误走了 groupWaitSec 就不会在慢任务结束前 steer
-  await fake.call('/save', { merge: { enabled: true, waitSec: 0.2, maxSec: 2, groupWaitSec: 5, groupMaxSec: 10, groupSteer: true } })
   try {
     mock.push(grp('555', '778', at('改成快的')))
     await until(() => agent.steered.length > before, 5000)

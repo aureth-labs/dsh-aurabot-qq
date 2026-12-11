@@ -60,7 +60,7 @@ function setup(t) {
     fake.dispose()
     if (oldDir === undefined) delete process.env.AURABOT_DATA_DIR
     else process.env.AURABOT_DATA_DIR = oldDir
-    rmSync(root, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })
   return { hub, fake, cfg, log, logs, c, calls, orphans, root,
     mode: (value) => { mode = value },
