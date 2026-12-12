@@ -1,4 +1,4 @@
-// 浮岛小镇（鱼）模块：工具行为与镇服契约的对齐。
+// 雾都：浮岛小镇（鱼）模块：工具行为与镇服契约的对齐。
 //
 // 这个模块是「外部鱼接入」的第一条真实用户链路，出错的表现都是「她说不清自己在哪/发不出话」，
 // 很难从 QQ 侧反查。这里用假镇服把每条工具发出的请求、以及失败时的措辞钉住：
@@ -21,7 +21,7 @@ function fakeTown(routes) {
     const { pathname, search } = new URL(url)
     const path = pathname + search
     const body = init?.body ? JSON.parse(init.body) : undefined
-    calls.push({ method, path, body, headers: init?.headers, url })
+    calls.push({ method, path, body, headers: init?.headers, redirect: init?.redirect, url })
     const handler = routes[`${method} ${pathname}`] || routes[`${method} ${pathname}/*`]
     if (!handler) return new Response(JSON.stringify({ ok: false, error: 'NOT_FOUND', message: `假镇服没配 ${method} ${path}` }), { status: 404 })
     const out = typeof handler === 'function' ? handler({ method, path, body }) : handler
@@ -36,11 +36,15 @@ function loadModule({ settings, routes = {} } = {}) {
   const originalFetch = globalThis.fetch
   globalThis.fetch = town.fetch
   const builders = []
+  const handlers = new Map()
+  const saved = { enabled: true, baseUrl: 'http://town.test', credential: 'tok-1', seatKind: 'action', ...settings }
   townFish.setup({
-    settings: () => ({ enabled: true, baseUrl: 'http://town.test', credential: 'tok-1', seatKind: 'action', ...settings }),
+    settings: () => saved,
+    saveSettings: (patch) => Object.assign(saved, patch),
     tool: (builder) => { builders.push(builder) },
+    route: (path, handle, options) => handlers.set(path, { handle, options }),
     log: silent,
-    core: {},
+    core: { http: { body: async (req) => req.body } },
     dsh: {},
   })
   const tools = builders[0]({ chat: { kind: 'private', chatId: 'private:1', userId: '1' }, level: 'full', sessionId: 's1' })
@@ -50,7 +54,7 @@ function loadModule({ settings, routes = {} } = {}) {
     return found
   }
   return {
-    tools, tool, calls: town.calls,
+    tools, tool, handlers, calls: town.calls, saved,
     restore: () => { globalThis.fetch = originalFetch },
   }
 }
@@ -58,6 +62,8 @@ function loadModule({ settings, routes = {} } = {}) {
 test('房间、移动、聊天和钓鱼工具使用跨平台命名', (t) => {
   const m = loadModule()
   t.after(m.restore)
+  assert.equal(townFish.name, '雾都：浮岛小镇（鱼）')
+  assert.equal(townFish.id, 'town-fish')
   assert.deepEqual(m.tools.map((x) => x.name), [
     'town_status', 'town_enter', 'town_leave', 'town_move', 'town_look', 'town_say',
     'town_fish', 'town_fish_status', 'town_fish_pull',
@@ -83,11 +89,104 @@ test('enabled=false 或 system 会话时不给工具', (t) => {
     townFish.setup({
       settings: () => ({ enabled: true, baseUrl: 'http://town.test', credential: 'tok', seatKind: 'action', ...settings }),
       tool: (b) => builders.push(b), log: silent, core: {}, dsh: {},
+      route() {},
     })
     return builders[0]
   }
   assert.deepEqual(off({ enabled: false })({ chat: { kind: 'private' }, level: 'full' }), [])
   assert.deepEqual(off({})({ chat: { kind: 'system' }, level: 'full' }), [])
+})
+
+const probe = (m, body) => m.handlers.get('/town-fish/test-connection').handle({
+  method: 'POST', headers: { 'content-type': 'application/json' }, body,
+})
+
+const claim = (m, body) => m.handlers.get('/town-fish/claim').handle({
+  method: 'POST', headers: { 'content-type': 'application/json' }, body,
+})
+
+test('面板兑换接入码后只保存目标镇服和角色令牌，令牌不回传', async (t) => {
+  const code = '0123456789ABCDEFGHJKMNPQ'
+  const token = 'r'.repeat(43)
+  const m = loadModule({
+    settings: { seatKind: 'observe' },
+    routes: {
+      'POST /town/v1/agent/claim': { ok: true, data: { actorId: 7, token } },
+      'GET /town/v1/agent/status': { ok: true, actorId: 7, roomId: null },
+    },
+  })
+  t.after(m.restore)
+  assert.deepEqual(m.handlers.get('/town-fish/claim').options, { access: 'panel' })
+  assert.deepEqual(await claim(m, { baseUrl: ' https://town.test/town/v1/ ', code: code.toLowerCase() }), {
+    ok: true, message: '接入成功，角色令牌已保存',
+  })
+  assert.deepEqual(m.calls[0].body, { code })
+  assert.equal(m.calls[0].headers.authorization, undefined)
+  assert.equal(m.calls[0].redirect, 'manual')
+  assert.equal(m.saved.baseUrl, 'https://town.test/town/v1/')
+  assert.equal(m.saved.credential, token)
+  assert.equal(m.saved.seatKind, 'observe')
+  assert.equal((await probe(m, { baseUrl: m.saved.baseUrl })).ok, true)
+  assert.equal(m.calls[1].headers.authorization, 'Bearer ' + token)
+})
+
+test('过期接入码不改变旧设置，令牌栏误填接入码时直接指引切换', async (t) => {
+  const code = '0123456789ABCDEFGHJKMNPQ'
+  const m = loadModule({
+    routes: { 'POST /v1/agent/claim': () => new Response(null, { status: 404 }) },
+  })
+  t.after(m.restore)
+  assert.match((await probe(m, { baseUrl: 'http://town.test', credential: code })).message, /切换接入方式/)
+  assert.equal(m.calls.length, 0)
+  assert.match((await claim(m, { baseUrl: 'http://town.test', code })).message, /已过期/)
+  assert.equal(m.saved.credential, 'tok-1')
+})
+
+test('面板连接测试使用已有令牌，只查询角色状态且不回显令牌', async (t) => {
+  const m = loadModule({
+    routes: { 'GET /v1/agent/status': { ok: true, data: { actorId: 7, roomId: null } } },
+  })
+  t.after(m.restore)
+  const route = m.handlers.get('/town-fish/test-connection')
+  assert.deepEqual(route.options, { access: 'panel' })
+  assert.equal((await route.handle({ method: 'GET' })).ok, false)
+  assert.deepEqual(await probe(m, { baseUrl: 'http://town.test/v1/', credential: '' }), {
+    ok: true, message: '连接成功，角色令牌有效',
+  })
+  assert.equal(m.calls.length, 1)
+  assert.equal(m.calls[0].url, 'http://town.test/v1/agent/status')
+  assert.equal(m.calls[0].method, 'GET')
+  assert.equal(m.calls[0].headers.authorization, 'Bearer tok-1')
+  assert.equal(m.calls[0].redirect, 'manual')
+})
+
+test('试连其他地址时要求新令牌，明确清空也不会回退到旧令牌', async (t) => {
+  const m = loadModule({
+    routes: { 'GET /v1/agent/status': { ok: true, data: { roomId: null } } },
+  })
+  t.after(m.restore)
+  assert.match((await probe(m, { baseUrl: 'http://other-town.test' })).message, /请填写该镇服的角色令牌/)
+  assert.match((await probe(m, { baseUrl: 'http://town.test', credential: null })).message, /还没配置角色令牌/)
+  assert.equal(m.calls.length, 0)
+  assert.equal((await probe(m, { baseUrl: 'http://other-town.test', credential: 'new-token' })).ok, true)
+  assert.equal(m.calls.length, 1)
+  assert.equal(m.calls[0].headers.authorization, 'Bearer new-token')
+  assert.equal(m.calls[0].url, 'http://other-town.test/v1/agent/status')
+})
+
+test('连接测试会区分失效令牌、跳转和返回普通 JSON 的错误地址', async (t) => {
+  let response = () => new Response('脱敏测试 tok-1', { status: 401 })
+  const m = loadModule({ routes: { 'GET /v1/agent/status': () => response() } })
+  t.after(m.restore)
+  const body = { baseUrl: 'http://town.test' }
+  const rejected = await probe(m, body)
+  assert.equal(rejected.ok, false)
+  assert.match(rejected.message, /角色令牌无效/)
+  assert.doesNotMatch(rejected.message, /tok-1/)
+  response = () => new Response(null, { status: 302, headers: { Location: 'http://other-town.test/status' } })
+  assert.match((await probe(m, body)).message, /镇服地址发生跳转/)
+  response = () => new Response(JSON.stringify({ ok: true, data: { unrelated: true } }))
+  assert.deepEqual(await probe(m, body), { ok: false, message: '此地址未返回镇服角色状态，请检查镇服地址' })
 })
 
 test('town_status 用当前角色令牌查 /v1/agent/status，在房时报房号与席别', async (t) => {

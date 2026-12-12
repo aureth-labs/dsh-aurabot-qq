@@ -13003,27 +13003,61 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h(SessionWorkspace, { st, draft, setDraft, toast, reload }),
         h(Browser, { draft, setDraft }),
         h(RemotePetConnection, { st, toast, reload }),
-        h(TownFishSettings, { st, draft, setDraft }),
+        h(TownFishSettings, { st, draft, setDraft, toast, reload }),
         h(Tools, { toast }),
       )
     }
 
     /**
-     * 浮岛小镇（鱼）：内置模块的配置卡。
+     * 雾都：浮岛小镇（鱼）的内置模块配置卡。
      *
      * 模块本身只声明了 settings，没有 panel；按现有面板规则，内置模块不会再自动生成
      * 一个独立页。这里把它挂在「系统 → 更多设置」，避免有参数却无处填写。
      */
-    function TownFishSettings({ st, draft, setDraft }) {
+    function TownFishSettings({ st, draft, setDraft, toast, reload }) {
       const f = useField(draft, setDraft)
       const saved = (st.config && st.config.ext && st.config.ext['town-fish']) || {}
       const editing = (draft.ext && draft.ext['town-fish']) || {}
       const enabled = editing.enabled !== undefined ? editing.enabled !== false : saved.enabled !== false
       const seatKind = editing.seatKind || saved.seatKind || 'action'
       const mod = (st.modules || []).find((m) => m && m.id === 'town-fish')
+      const baseUrl = String(editing.baseUrl ?? saved.baseUrl ?? '').trim()
+      const [mode, setMode] = useState('credential')
+      const [code, setCode] = useState('')
+      const [busy, setBusy] = useState(false)
+      const connectionInFlight = useRef(false)
+      const usingCode = mode === 'code'
+      const testConnection = async () => {
+        if (!baseUrl || (usingCode && !code.trim()) || connectionInFlight.current) return
+        connectionInFlight.current = true
+        setBusy(true)
+        try {
+          const r = usingCode
+            ? await post('/town-fish/claim', { baseUrl, code: code.trim() })
+            : await post('/town-fish/test-connection', { baseUrl, credential: editing.credential })
+          toast(r?.message || '连接测试没有返回结果', r?.ok === true ? 'ok' : 'err')
+          if (usingCode && r?.ok === true) {
+            setCode('')
+            setMode('credential')
+            setDraft((current) => {
+              const ext = current.ext || {}
+              const next = { ...ext['town-fish'], credentialSet: true }
+              if (next.credential === editing.credential) delete next.credential
+              if (next.baseUrl === editing.baseUrl) next.baseUrl = baseUrl
+              return { ...current, ext: { ...ext, 'town-fish': next } }
+            })
+            await reload?.()
+          }
+        } finally {
+          connectionInFlight.current = false
+          setBusy(false)
+        }
+      }
       return h(Card, {
-        title: '浮岛小镇（鱼）',
-        desc: '把一只浮岛小镇角色接进来，让她在聊天里进镇、说话、垂钓。需要先在镇服生成接入材料，把下面的地址和角色令牌填进来。',
+        title: '雾都：浮岛小镇（鱼）',
+        right: h(Btn, { small: true, disabled: busy || !baseUrl || (usingCode && !code.trim()), onClick: testConnection },
+          usingCode ? '兑换并保存' : '测试连接'),
+        desc: '接入雾都角色后，鱼可以在镇里移动、聊天和钓鱼。',
       },
         h(Row, { label: '启用', hint: '关掉后不再向她注册镇服工具' },
           h(Switch, {
@@ -13032,8 +13066,17 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           })),
         h(Row, { label: '镇服地址', hint: '例如 https://town.example.com；本地开发可填 http://127.0.0.1:2567' },
           f.text('ext.town-fish.baseUrl', { size: 'wide', placeholder: 'https://town.example.com' })),
-        h(Row, { label: '角色令牌', hint: '镇服「生成接入材料」后 claim 得到的角色令牌；只保存在本机，不会回显原文' },
-          f.secret('ext.town-fish.credential', { size: 'wide', placeholder: editing.credentialSet || saved.credentialSet ? '已保存（不改就留空）' : '粘贴角色令牌' })),
+        h(Row, { label: '接入方式' },
+          h(Select, { value: mode, options: [
+            { value: 'credential', label: '长期角色令牌' },
+            { value: 'code', label: '一次性接入码' },
+          ], onChange: (value) => { if (!connectionInFlight.current) { setMode(value); setCode('') } } })),
+        usingCode
+          ? h(Row, { label: '一次性接入码', hint: '在雾都镇内设置的「鱼接入」复制。兑换成功后自动保存角色令牌。' },
+              h('input', { name: 'town-fish-invite-code', type: 'password', className: 'ab-input wide', autoComplete: 'off',
+                spellCheck: false, disabled: busy, placeholder: '粘贴 24 位接入码', value: code, onChange: (e) => setCode(e.target.value) }))
+          : h(Row, { label: '角色令牌', hint: '可以先测试连接，用页面的「保存」保留修改。' },
+              f.secret('ext.town-fish.credential', { size: 'wide', placeholder: editing.credentialSet || saved.credentialSet ? '已保存（不改就留空）' : '粘贴角色令牌' })),
         h(Row, { label: '进房席别', hint: '行动席能说话/垂钓；旁观席只能看' },
           h(Select, {
             value: seatKind,
