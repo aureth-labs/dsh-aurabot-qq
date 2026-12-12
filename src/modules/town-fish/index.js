@@ -4,7 +4,7 @@
 // 走的是镇服的 HTTP Agent 面（/v1/agent/*），凭据就是镇服角色令牌；不需要 MCP、不需要 WS。
 //
 // 配置从哪来：在镇服侧「接入材料」里一次生成的 bootstrap JSON，把 baseUrl 与 credential 两项
-// 抄进本模块设置页即可（credential 用 password 类型，不落明文日志）。
+// 抄进「系统 → 更多设置 → 浮岛小镇（鱼）」卡片即可（credential 用 password 类型，不落明文日志）。
 //
 // 设计取舍：
 // - 全部用原生 fetch 而不是 fetchGuarded：镇服常在家用网/内网（http://127.0.0.1:2567），

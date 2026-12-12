@@ -3,3 +3,5 @@ node_modules/
 *.tmp-*
 # 本地测试流水账：AGENTS.md 约定的工作区文件，含本机号码/路径等信息，不进仓库
 TESTLOG.md
+# town-mcp 联调的本地材料：真实角色凭据与临时脚本，绝不进仓库（含历史）
+town-mcp-*.local.*

@@ -13,6 +13,7 @@ import { dataDir, readJson, writeJson, writeJsonAtomicFsync } from '../core/stor
 import { BIG } from '../core/config.js'
 import { randomUUID } from 'node:crypto'
 import { quietWindowOf } from '../core/time-window.js'
+import { cleanText } from '../core/text.js'
 import { cleanOutboundText } from '../chat/reply.js'
 import { isOwner, isOwnerChatMuted, isOwnerPrivateChat, resolveFriendTarget } from '../chat/access.js'
 import { normalizeChatId, parseChatId, sameChat } from '../gateway/address.js'
@@ -43,6 +44,30 @@ const SILENCE = '[沉默]'
 const clip = (text, max = 120) => {
   const s = String(text ?? '').replace(/\s+/g, ' ').trim()
   return s.length > max ? `${s.slice(0, max)}…` : s
+}
+
+/**
+ * 格式化主动搭话上报给心情流水的理由：
+ * - 放宽到 48 字符，完整保留「突然想起「…」，想跟主人提一句」等常见意图，避免在 20 字处硬断；
+ * - 超长时按码点安全截断（不劈开 emoji），补省略号「…」，并补齐被截断在内部的「」/『』/（）；
+ * - 内容为空时只返回「主动搭话」，不留孤零零的冒号。
+ */
+export function formatProactiveMoodReason(text, max = 48) {
+  const s = cleanText(text).replace(/\s+/g, ' ').trim()
+  if (!s) return '主动搭话'
+  const chars = [...s]
+  if (chars.length <= max) return `主动搭话：${s}`
+  const head = chars.slice(0, max).join('').replace(/[…\s]+$/u, '')
+  if (!head) return '主动搭话'
+  const openStack = []
+  const pairs = { '「': '」', '『': '』', '（': '）' }
+  const closers = new Set(Object.values(pairs))
+  for (const ch of head) {
+    if (pairs[ch]) openStack.push(pairs[ch])
+    else if (closers.has(ch) && openStack.at(-1) === ch) openStack.pop()
+  }
+  const suffix = openStack.length ? `…${openStack.reverse().join('')}` : '…'
+  return `主动搭话：${head}${suffix}`
 }
 const clampInt = (v, d, lo, hi) => {
   const n = Number(v)
@@ -1219,7 +1244,7 @@ export function createPurpose({ getConfig, setConfig, hub, log, isMuted, mood, m
     const feel = Math.max(-10, Math.min(10, Number(memo?.feelings?.moodDelta) || 0))
     const total = delta + feel
     if (!total) return
-    try { m.nudge(total, `主动搭话：${String(purpose?.text || '').slice(0, 20)}`, chatId) } catch {}
+    try { m.nudge(total, formatProactiveMoodReason(purpose?.text), chatId) } catch {}
   }
 
   /** 主人（或朋友）最近真的发过来的几句话，越靠后越新。追问的提示词要拿它当真实上下文。 */

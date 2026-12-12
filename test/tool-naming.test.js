@@ -53,6 +53,7 @@ const MODULE_FILES = new Map([
   ['input-rejection-notice', 'src/modules/input-rejection-notice/index.js'],
   ['video-understand', 'src/modules/video-understand/index.js'],
   ['town-fish', 'src/modules/town-fish/index.js'],
+  ['town-mcp', 'src/modules/town-mcp/index.js'],
 ])
 
 const REGEX_PRECEDING_KEYWORDS = new Set([

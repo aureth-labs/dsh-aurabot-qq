@@ -33,7 +33,8 @@ function fakePng(w, h, salt = 0) {
 // 「模型」脚本
 async function brain({ preset, text, images, callTool }) {
   // 脚本按聊天内容匹配分支；时间/记忆/心情等上下文提示由独立回归检查，不当作用户新说的话。
-  text = text.split('\n').filter(line => !line.startsWith('【当前本机时间】') && !line.startsWith('（你现在')).join('\n')
+  // 标成背景的消息（本号自己刚发的回执等）只是时间线，不是这一轮谁在请求：假模型按关键词匹配时不能把它们当指令
+  text = text.split('\n').filter(line => !line.startsWith('【当前本机时间】') && !line.startsWith('（你现在') && !line.includes('【背景消息，不是本轮请求】')).join('\n')
   // 后台写空间日记会附带当天聊天片段：优先命中日记分支，避免聊天片段里的测试触发词误匹配聊天工具。
   if (text.includes('【写空间日记】')) return '今天主人夸我可爱，开心得尾巴甩来甩去。晚饭吃了一大碗白米饭，满足～明天也要元气满满地陪大家聊天呀'
   // 记忆等上下文可能整段挂在用户消息前面：从聊天正文那行截断
@@ -285,10 +286,11 @@ test('群聊点名轮：开启 groupSteer 且还在跑时再被 @，直接 steer
   const sentBefore = sentTo('group', '555').length
   const startedBefore = slowTaskEntered
   const at = (t) => [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' ' + t } }]
+  // 先保存配置再启动慢任务：/save 在本机可能耗时超过 1.5s，若放在慢任务后面，
+  // 第二条 @ 到达时原回合可能已经结束，测的就不是 groupSteer 了。
+  await fake.call('/save', { merge: { enabled: true, waitSec: 0.2, maxSec: 2, groupWaitSec: 5, groupMaxSec: 10, groupSteer: true } })
   mock.push(grp('555', OWNER, at('跑个慢任务'), 'xiaoming'))
   await until(() => slowTaskEntered > startedBefore)
-  // 故意把 groupWaitSec 拉大到 5s、保持 waitSec=0.2s：若错误走了 groupWaitSec 就不会在慢任务结束前 steer
-  await fake.call('/save', { merge: { enabled: true, waitSec: 0.2, maxSec: 2, groupWaitSec: 5, groupMaxSec: 10, groupSteer: true } })
   try {
     mock.push(grp('555', '778', at('改成快的')))
     await until(() => agent.steered.length > before, 5000)

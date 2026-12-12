@@ -169,6 +169,48 @@ export function selfEchoEntry(msg, { sentIds, now = Date.now() } = {}) {
   }
 }
 
+/**
+ * 把她自己刚发到群里的消息按真实发送顺序记进群聊上下文，避免生成耗时期间被群友插话后，
+ * 下一轮「之前在聊」漏掉她自己的发言导致时间线错位（如误把紧跟她后面的反应当成说别人）。
+ */
+export function botSentGroupEntry(message, { botQQ = '', messageId = '', chatId = '', now = Date.now(), hasUnfed = false } = {}) {
+  const segs = Array.isArray(message) ? message : []
+  const said = segs
+    .map((s) => {
+      const type = s && s.type
+      if (type === 'text') return String(s.data?.text || '')
+      if (type === 'image') return '[图片]'
+      if (type === 'file') return '[文件]'
+      if (type === 'record') return '[语音]'
+      return ''
+    })
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!said) return null
+  const rep = segs.find((s) => s && s.type === 'reply' && s.data?.id !== undefined)
+  return {
+    ...(chatId ? { chatId: String(chatId) } : {}),
+    t: now,
+    uid: String(botQQ || ''),
+    nick: '你',
+    text: said.slice(0, 500),
+    at: false,
+    mid: String(messageId || ''),
+    direct: false,
+    replyId: rep ? String(rep.data.id) : '',
+    images: [],
+    stickers: [],
+    voicePromise: null,
+    voiceText: '',
+    self: true,
+    // 如果发送瞬间缓冲里已经有未喂给她的群友插话，则跟随它们保持 fed=false，确保下一轮按真实发送顺序展示；
+    // 否则直接记为 fed=true，下一轮只出现在「之前在聊」末尾，不污染「刚才新说的」。
+    fed: !hasUnfed,
+  }
+}
+
 export function looksLikeSystemCard(text) {
   const s = String(text || '')
   if (s.length < 40) return false
@@ -3655,6 +3697,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         }
         recordDeliveryTypes(chatId, message, Boolean(sent?.queued))
         if (!sent?.queued) {
+          if (tgt.kind === 'group' && !sensitive) {
+            rememberGroupBotSent(normSegId || chatId, message, sent?.messageId ?? '')
+          }
           bump('sent')
           if (outputScope.getStore()?.chatId === chatId) outputScope.getStore().sent++
         }
@@ -3690,6 +3735,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         addSentId(normSegId || chatId, r.message_id)
         const { parts: sentParts } = segmentsToGatewayParts(message)
         rememberRecentMessage({ chatId: normSegId || chatId, messageId: r.message_id, at: Date.now(), sender: { account: selfAccountFor(normSegId || chatId), isBot: true }, parts: sentParts })
+      }
+      if (tgt.kind === 'group' && !sensitive) {
+        rememberGroupBotSent(normSegId || chatId, message, r?.message_id ?? '')
       }
       bump('sent')
       recordDeliveryTypes(chatId, message)
@@ -6171,6 +6219,24 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     groupBuf.set(groupKey, buf)
   }
 
+  function rememberGroupBotSent(targetChatId, message, messageId = '') {
+    const groupKey = groupContextKey(targetChatId)
+    if (!groupKey) return
+    const buf = groupBuf.get(groupKey) || []
+    const entry = botSentGroupEntry(message, {
+      botQQ: selfAccountFor(targetChatId),
+      messageId,
+      chatId: targetChatId,
+      now: Date.now(),
+      hasUnfed: buf.some((x) => !x.fed && !x.inputRejected && !x.systemCard),
+    })
+    if (!entry) return
+    if (entry.mid && entry.mid !== '0' && buf.some((row) => row.mid === entry.mid)) return
+    buf.push(entry)
+    while (buf.length > 40) buf.shift()
+    groupBuf.set(groupKey, buf)
+  }
+
   /** 网关记录 QQ 本号在群里的发言，仅补群上下文。 */
   function onGatewaySelfSent(ev) {
     if (disposed || getConfig().enabled === false || ev?.platform !== defaultPlatform() || ev.chat?.kind !== 'group') return
@@ -6855,9 +6921,13 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     }
     // 新消息带编号，她想专门回某一条时可以引用；编号 → QQ 消息 ID 记下来，发的时候换成引用
     const refs = {}
-    const numbered = fresh.map((x, i) => {
-      if (x.mid && x.mid !== '0') refs[i + 1 + refOffset] = { mid: x.mid, uid: x.uid, direct: Boolean(x.direct) }
-      return `[${i + 1 + refOffset}] ${line(x)}`
+    let refNo = 0
+    const numbered = fresh.map((x) => {
+      // 本号自己刚发的话只用来对齐时间线（#733），不是这一轮的请求：不编号、不记 refs，标成背景
+      if (x.self) return line({ ...x, backgroundOnly: true })
+      refNo += 1
+      if (x.mid && x.mid !== '0') refs[refNo + refOffset] = { mid: x.mid, uid: x.uid, direct: Boolean(x.direct) }
+      return `[${refNo + refOffset}] ${line(x)}`
     })
     groupRefs.set(groupKey, refs)
     const query = fresh.filter((x) => !x.self && !x.backgroundOnly).map((x) => x.text).filter(Boolean).join('\n')
@@ -7265,6 +7335,33 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       }
     }
     return content.filter((c) => c.type === 'text')
+  }
+
+  /**
+   * 后台轮次的内容块（支持图片）。
+   * 模块传的 { data, mediaType, name } 必须走附件服务登记成 attachment 块；
+   * 原始 base64 直接塞给模型适配层会让整轮请求 TRANSPORT 失败，所以没登记成的图一律丢掉。
+   */
+  async function backgroundContent(agent, prompt, images) {
+    const base = [{ type: 'text', text: cleanText(prompt) + '\n' + currentTimeLine() }]
+    const frames = (Array.isArray(images) ? images : []).filter((img) => img && typeof img.data === 'string' && img.data)
+    if (!frames.length) return base
+    const blocks = frames.slice(0, 8).map((img, i) => ({
+      type: 'image',
+      data: String(img.data).replace(/^data:[^;]+;base64,/, ''),
+      mediaType: img.mediaType || 'image/png',
+      name: img.name || `frame-${i + 1}`,
+    }))
+    let admitted
+    try {
+      admitted = await admit(agent, [...blocks, ...base])
+    } catch (error) {
+      log.warn('后台带图这一轮没加上图：', error.message)
+      return base
+    }
+    const kept = admitted.filter((c) => c.type === 'image' && c.attachment).map(({ data, ...c }) => c)
+    if (kept.length < blocks.length) log.debug(`后台带图这一轮：${blocks.length - kept.length} 张图未登记成附件`)
+    return kept.length ? [{ type: 'text', text: '（这一轮附了画面截图，按顺序看）' }, ...kept, ...base] : base
   }
 
   // 私聊里等她回复时，在 QQ 上显示「对方正在输入…」（模型慢的时候让人知道她在想）
@@ -8094,7 +8191,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
    *  是否真生效由 presetForChat 决定（noTools 压过它 + 主人的 ext.autotelic.presetIdOverride 开关）。
    *  model：可选 { provider, model, reasoningEffort? }。给了就这个 system 会话从本轮起用指定模型
    *  （只动这个后台会话，不改 DSH 全局默认；轻活想用便宜模型的模块走这个口）。 */
-  async function runSystemTurn(name, title, prompt, { timeoutMs = 180000, noTools = false, key: scope = '', presetId = '', level: levelName = '', model = null, titleMode } = {}) {
+  async function runSystemTurn(name, title, prompt, { images = [], timeoutMs = 180000, noTools = false, key: scope = '', presetId = '', level: levelName = '', model = null, titleMode } = {}) {
     // presetId（P0.4）：后台会话点名用哪个 preset（如 aurabot-autotelic）。默认 undefined 行为完全不变；
     // 是否真生效由 presetForChat 决定（noTools 压过它 + 主人的 ext.autotelic.presetIdOverride 开关）。
     const chat = { chatId: systemChatId(name, scope), kind: 'system', title, titleMode, noTools: !!noTools, presetId: String(presetId || ''), level: String(levelName || '') }
@@ -8150,10 +8247,14 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       wait.result.catch(() => {})
       result = wait.result
       // followup 可能等整轮结束才返回；超时后保留标记，直到收到 turn/end 或取消并归档。
-      Promise.resolve().then(() => {
+      Promise.resolve().then(async () => {
         assertActive()
         const sources = sourcesFor(chat.chatId)
-        return withPromptCapture(sources, () => agent.followup({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: cleanText(prompt) + '\n' + currentTimeLine() }], source: { kind: SOURCE_KIND, speaker: { role: 'none' } } }))
+        const content = await backgroundContent(agent, prompt, images)
+        assertActive()
+        if (st.system !== system) return
+        if (system.timedOutAt != null) { st.system = null; return }
+        return withPromptCapture(sources, () => agent.followup({ id: randomUUID(), role: 'user', content, source: { kind: SOURCE_KIND, speaker: { role: 'none' } } }))
       }).catch((error) => {
         if (st.system === system && system.timedOutAt == null) { st.system = null; system.reject(error) }
       })
