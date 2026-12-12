@@ -51,6 +51,7 @@ function loadPanel() {
     + '      typeof MemoryPage !== "undefined" && { MemoryPage },\n'
     + '      typeof PersonaMemory !== "undefined" && { PersonaMemory },\n'
     + '      typeof ContentTab !== "undefined" && { ContentTab },\n'
+    + '      { TownFishSettings },\n'
     + '      typeof Card !== "undefined" && { Card },\n'
     + '      { TABS, TAB_MODS, NAV_GROUPS, NAV_ALIAS })\n' + marker
   const script = new Script(source.replace(marker, inject), { filename: 'client/client.js' })
@@ -67,7 +68,10 @@ function loadPanel() {
     },
     fetch: async (url, opts = {}) => {
       calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null })
-      return { json: async () => fetchReply }
+      return { json: async () => {
+        if (fetchReply instanceof Error) throw fetchReply
+        return fetchReply
+      } }
     },
     window: { __ModuleLoader__: { load(value) { env.loader = value } } },
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length },
@@ -113,6 +117,61 @@ const findAll = (node, pred, out = []) => {
   return out
 }
 const text = (node) => (node == null || node === false || node === true ? '' : typeof node !== 'object' ? String(node) : Array.isArray(node) ? node.map(text).join('') : text(node.children))
+
+test('雾都卡片显示新标题，测试连接提交当前草稿而不保存', async () => {
+  const p = loadPanel()
+  const notices = []
+  p.setReply({ ok: true, message: '连接成功，角色令牌有效' })
+  const { tree } = p.render('TownFishSettings', {
+    st: { config: { ext: { 'town-fish': { baseUrl: 'http://saved.test', credentialSet: true } } } },
+    draft: { ext: { 'town-fish': { baseUrl: ' https://draft.test/v1 ', credential: 'test-token' } } },
+    setDraft: () => assert.fail('连接测试不应修改草稿'),
+    toast: (...args) => notices.push(args),
+  })
+  assert.ok(find(tree, (node) => node.type === 'h3' && text(node) === '雾都：浮岛小镇（鱼）'))
+  const button = find(tree, (node) => node.type === 'button' && text(node) === '测试连接')
+  assert.ok(button)
+  assert.equal(button.props.disabled, false)
+  assert.deepEqual(p.calls, [])
+  await Promise.all([button.props.onClick(), button.props.onClick()])
+  assert.deepEqual(p.calls, [{
+    url: '/aurabot/api/town-fish/test-connection', method: 'POST', body: { baseUrl: 'https://draft.test/v1', credential: 'test-token' },
+  }])
+  assert.deepEqual(notices, [['连接成功，角色令牌有效', 'ok']])
+  p.setReply(new Error('宿主响应无法解析'))
+  await button.props.onClick()
+  assert.deepEqual(notices.at(-1), ['连不上插件：宿主响应无法解析', 'err'])
+})
+
+test('雾都卡片兑换一次性接入码，保留其他设置草稿并重新读取配置', async () => {
+  const p = loadPanel()
+  const code = '0123456789ABCDEFGHJKMNPQ'
+  let reloads = 0
+  let draft = { ext: { 'town-fish': { baseUrl: 'https://town.test', credential: 'old-typed-token', seatKind: 'observe' }, other: { enabled: true } } }
+  const render = () => p.render('TownFishSettings', {
+    st: { config: { ext: {} } }, draft,
+    setDraft: (update) => { draft = update(draft) },
+    toast: () => {}, reload: () => { reloads++ },
+  })
+  const method = find(render().raw, node => node.props?.options?.some(option => option.value === 'code'))
+  method.props.onChange('code')
+  const input = find(render().tree, node => node.type === 'input' && node.props.name === 'town-fish-invite-code')
+  assert.equal(input.props.type, 'password')
+  assert.equal(draft.ext['town-fish'].credential, 'old-typed-token')
+  input.props.onChange({ target: { value: code } })
+  const button = find(render().tree, node => node.type === 'button' && text(node) === '兑换并保存')
+  p.setReply({ ok: true, message: '接入成功，角色令牌已保存' })
+  await button.props.onClick()
+  assert.deepEqual(p.calls, [{
+    url: '/aurabot/api/town-fish/claim', method: 'POST', body: { baseUrl: 'https://town.test', code },
+  }])
+  assert.equal(draft.ext['town-fish'].credential, undefined)
+  assert.equal(draft.ext['town-fish'].credentialSet, true)
+  assert.equal(draft.ext['town-fish'].seatKind, 'observe')
+  assert.equal(draft.ext.other.enabled, true)
+  assert.equal(reloads, 1)
+  assert.ok(find(render().tree, node => node.type === 'button' && text(node) === '测试连接'))
+})
 
 // 迁移块提取：扫所有「哨兵 if 块」（哨兵名含数字，如 -v1/-v2），按块体特征挑出目标块再沙箱执行
 function findMigrationBlocks(keyword) {

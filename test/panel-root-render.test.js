@@ -1658,7 +1658,7 @@ test('更多设置按顺序显示五个入口，浮岛小镇卡片可填写', as
   const view = renderPage()
   const content = text(view)
   let previous = -1
-  for (const label of ['Aurabot 会话放在哪', '使用 DSH 侧边浏览器', '远端桌宠直连（可选）', '浮岛小镇（鱼）', '外置工具']) {
+  for (const label of ['Aurabot 会话放在哪', '使用 DSH 侧边浏览器', '远端桌宠直连（可选）', '雾都：浮岛小镇（鱼）', '外置工具']) {
     const heading = findMatchingNode(view, n => n.type === 'h3' && text(n) === label)
     assert.ok(heading, label + '卡片应显示')
     const index = content.indexOf(label)
@@ -1669,6 +1669,7 @@ test('更多设置按顺序显示五个入口，浮岛小镇卡片可填写', as
   const townToken = findMatchingNode(view, n => n.type === 'input' && n.props.type === 'password')
   assert.ok(townBase, '浮岛小镇卡片应有镇服地址输入框')
   assert.ok(townToken, '浮岛小镇卡片应有角色令牌输入框')
+  assert.ok(findButton(view, '测试连接'), '浮岛小镇卡片应有测试连接按钮')
   await flush()
   assert.ok(page.calls.some(call => call.url.endsWith('/tools')), '外置工具应读取检测结果')
 
