@@ -1,7 +1,7 @@
 // 内置模块：浮岛小镇（镇服）里的那条鱼。
 //
-// 用途：把一只镇服角色（actor）接进来，让她在 QQ 里就能「进镇、说话、垂钓、看房间」。
-// 走的是镇服的 HTTP Agent 面（/v1/agent/*），凭据就是镇服角色令牌；不需要 MCP、不需要 WS。
+// 用途：把镇服角色接入 Aurabot，经 HTTP Agent 面进镇、移动、说话和垂钓。
+// 镇服会把移动和钓鱼事件广播给同房游戏客户端，工具本身使用角色令牌。
 //
 // 配置从哪来：在镇服侧「接入材料」里一次生成的 bootstrap JSON，把 baseUrl 与 credential 两项
 // 抄进「系统 → 更多设置 → 浮岛小镇（鱼）」卡片即可（credential 用 password 类型，不落明文日志）。
@@ -14,6 +14,23 @@
 import { defineTool } from '../../tools/tools.js'
 
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra })
+const ROOM_SEAT = { action: '行动席', observe: '旁观席' }
+const FISH_PHASE = { none: '当前没有在途鱼竿', waiting_bite: '正在等鱼咬钩', hooking: '鱼已咬钩，可以提竿' }
+
+function townBase(value) {
+  try {
+    const url = new URL(value)
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return ''
+    const mount = url.pathname.replace(/\/+$/, '').replace(/\/v1$/, '')
+    return url.origin + mount
+  } catch {
+    return ''
+  }
+}
+
+function finiteCoordinate(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+}
 
 export default {
   id: 'town-fish',
@@ -21,7 +38,7 @@ export default {
   version: '1.0.0',
   api: 3,
   platforms: ['*'],
-  description: '把她接进浮岛小镇：进镇（自动分配房间）、说话、垂钓、看房内情况（town_status / town_look / town_say / town_fish）',
+  description: '把她接进浮岛小镇，进房、查看房况、移动、聊天和垂钓',
   defaults: {
     baseUrl: '',
     credential: '',
@@ -30,7 +47,7 @@ export default {
   },
   settings: [
     { key: 'enabled', label: '启用', type: 'switch', hint: '关掉后不再注册这些工具' },
-    { key: 'baseUrl', label: '镇服地址', type: 'string', hint: '如 https://town.example.com（本地开发填 http://127.0.0.1:2567）' },
+    { key: 'baseUrl', label: '镇服地址', type: 'string', hint: '粘贴接入材料中的地址，也可以使用以 /v1 结尾的地址' },
     { key: 'credential', label: '角色令牌', type: 'password', hint: '镇服「接入材料」里生成的角色凭据，权限等同于这只鱼本人' },
     { key: 'seatKind', label: '进房席别', type: 'string', hint: 'action=行动席（能说话/垂钓），observe=旁观席' },
   ],
@@ -38,15 +55,16 @@ export default {
   setup(api) {
     const on = () => api.settings().enabled !== false
 
-    // 一次请求就够用的薄封装：统一超时、统一把「非 2xx / ok:false」摊平成 {ok:false,message}，
-    // 这样她在工具里看到的永远是同一句话，不用自己判断状态码。
     async function call(method, path, body) {
       const s = api.settings()
-      const base = String(s.baseUrl || '').trim().replace(/\/+$/, '')
+      const address = String(s.baseUrl || '').trim()
       const token = String(s.credential || '').trim()
-      if (!base) return { ok: false, message: '还没配置镇服地址（设置页 baseUrl）' }
+      if (!address) return { ok: false, message: '还没配置镇服地址（设置页 baseUrl）' }
+      const base = townBase(address)
+      if (!base) return { ok: false, message: '镇服地址须为有效的 HTTP 或 HTTPS 地址' }
       if (!token) return { ok: false, message: '还没配置角色令牌（设置页 credential）' }
       let res
+      let text
       try {
         res = await fetch(base + path, {
           method,
@@ -54,25 +72,32 @@ export default {
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: AbortSignal.timeout(15_000),
         })
+        text = await res.text()
       } catch (error) {
         return { ok: false, message: `连不上镇服（${base}）：${error?.message || error}` }
       }
-      const text = await res.text()
       let data = null
       try { data = text ? JSON.parse(text) : null } catch { /* 非 JSON（如 502 网关页）下面统一报 */ }
-      if (!data) return { ok: false, message: `镇服返回了非 JSON 响应（HTTP ${res.status}）` }
-      if (data.ok === false) return { ok: false, message: String(data.message || data.error || `HTTP ${res.status}`) }
+      if (!data || typeof data !== 'object') return { ok: false, message: `镇服返回了非 JSON 响应（HTTP ${res.status}）` }
+      if (!res.ok || data.ok === false) return { ok: false, message: String(data.message || data.error || `HTTP ${res.status}`) }
       return { ok: true, data: data.data === undefined ? data : data.data }
     }
 
-    // 进镇：不传 roomId 由镇服自动分配（这是 2026-12-06 起支持的能力，免得她先挑房间）。
-    // 已经在房里时，镇服回 alreadyInRoom=true，本函数直接返回当前房，不产生多余事件。
-    async function ensureRoom() {
+    async function ensureRoom(roomId) {
       const st = await call('GET', '/v1/agent/status')
       if (!st.ok) return st
-      if (st.data?.roomId != null) return { ok: true, data: { roomId: Number(st.data.roomId), seatKind: st.data.seatKind, alreadyInRoom: true } }
+      const currentRoom = Number(st.data?.roomId)
+      if (Number.isSafeInteger(currentRoom) && currentRoom > 0 && (roomId === undefined || currentRoom === roomId)) {
+        return { ok: true, data: { roomId: currentRoom, seatKind: st.data.seatKind, alreadyInRoom: true } }
+      }
       const seatKind = String(api.settings().seatKind || 'action') === 'observe' ? 'observe' : 'action'
-      return call('PUT', '/v1/agent/room', { seatKind })
+      const result = await call('PUT', '/v1/agent/room', { seatKind, roomId })
+      if (!result.ok) return result
+      const enteredRoom = Number(result.data?.roomId ?? roomId)
+      if (!Number.isSafeInteger(enteredRoom) || enteredRoom < 1) {
+        return { ok: false, message: '镇服未确认房间编号，请重新查询角色状态' }
+      }
+      return { ok: true, data: { ...result.data, roomId: enteredRoom, seatKind: result.data?.seatKind ?? seatKind } }
     }
 
     api.tool((where) => {
@@ -87,18 +112,50 @@ export default {
             const r = await call('GET', '/v1/agent/status')
             if (!r.ok) return r
             const d = r.data || {}
-            return { ok: true, message: d.roomId == null ? '现在不在镇里（可以让她进镇）' : `在房间 ${d.roomId}，${d.seatKind === 'observe' ? '旁观席' : '行动席'}` }
+            return { ok: true, data: d, message: d.roomId == null ? '现在不在镇里（可以让她进镇）' : `在房间 ${d.roomId}，${ROOM_SEAT[d.seatKind] || '席别未知'}` }
           },
         }),
         defineTool({
           name: 'town_enter',
-          description: '进镇：自动分配一个有空位的房间并落座（已经在房里就直接返回原房）',
-          properties: {},
-          execute: async () => {
-            const r = await ensureRoom()
+          description: '进镇或切到指定房间。省略 roomId 时自动分配，有座位时留在原房间',
+          properties: { roomId: { type: 'integer', minimum: 1, description: '想进入的镇服房间编号，可以省略' } },
+          execute: async (args) => {
+            const roomId = args?.roomId
+            if (roomId !== undefined && (!Number.isSafeInteger(roomId) || roomId < 1)) return { ok: false, message: '房间编号须为正整数' }
+            const r = await ensureRoom(roomId)
             if (!r.ok) return r
             const d = r.data || {}
-            return { ok: true, message: `进镇成功：房间 ${d.roomId}（${d.seatKind === 'observe' ? '旁观席' : '行动席'}）` }
+            return { ok: true, data: d, message: `进镇成功：房间 ${d.roomId}（${ROOM_SEAT[d.seatKind] || '席别未知'}）` }
+          },
+        }),
+        defineTool({
+          name: 'town_leave',
+          description: '离开当前房间并释放席位',
+          properties: {},
+          execute: async () => {
+            const r = await call('DELETE', '/v1/agent/room')
+            return r.ok ? { ok: true, message: '已离开房间' } : r
+          },
+        }),
+        defineTool({
+          name: 'town_move',
+          description: '把当前角色移动至已知可达的地图坐标。行动席上的角色移动会显示给同房玩家',
+          properties: {
+            x: { type: 'number', description: '地图 X 坐标' },
+            y: { type: 'number', description: '地图 Y 坐标，对应 Godot 世界 Z 轴' },
+            facing: { type: 'number', description: '朝向角，可以省略' },
+          },
+          required: ['x', 'y'],
+          execute: async (args) => {
+            const { x, y, facing } = args || {}
+            if (!finiteCoordinate(x) || !finiteCoordinate(y) || (facing !== undefined && !finiteCoordinate(facing))) {
+              return { ok: false, message: '请提供有效的数字坐标和朝向' }
+            }
+            const room = await ensureRoom()
+            if (!room.ok) return room
+            if (room.data.seatKind === 'observe') return { ok: false, message: '旁观席不能移动，请先进入行动席' }
+            const r = await call('POST', '/v1/agent/move', { x, y, f: facing })
+            return r.ok ? { ...r, message: `已在房间 ${room.data.roomId} 移动到（${x}, ${y}）` } : r
           },
         }),
         defineTool({
@@ -109,11 +166,12 @@ export default {
             const room = await ensureRoom()
             if (!room.ok) return room
             const roomId = Number(room.data?.roomId)
-            const snap = await call('GET', '/v1/agent/room/snapshot')
-            const ev = await call('GET', '/v1/agent/events?after=0')
-            const members = (snap.ok ? snap.data?.members : []) || []
-            const events = (ev.ok ? ev.data?.events : []) || []
-            const limit = Math.min(50, Math.max(1, Number(args?.limit) || 10))
+            const [snap, ev] = await Promise.all([call('GET', '/v1/agent/room/snapshot'), call('GET', '/v1/agent/events?after=0')])
+            if (!snap.ok) return snap
+            if (!ev.ok) return ev
+            const members = snap.data?.members || []
+            const events = ev.data?.events || []
+            const limit = Math.min(50, Math.max(1, Math.trunc(Number(args?.limit) || 10)))
             const lines = events.slice(-limit).map((e) => `#${e.seq} ${e.kind}`)
             return {
               ok: true,
@@ -144,14 +202,48 @@ export default {
         }),
         defineTool({
           name: 'town_fish',
-          description: '在镇里当前房间的钓位下竿（人必须在房里）',
-          properties: { requestId: str('幂等键，可选；重试用同一个值不会重复下竿') },
+          description: '在房内指定水边坐标抛竿，抛竿后用 town_fish_status 查询咬钩，再用 town_fish_pull 提竿',
+          properties: {
+            x: { type: 'number', description: '抛竿点地图 X 坐标' },
+            y: { type: 'number', description: '抛竿点地图 Y 坐标，对应 Godot 世界 Z 轴' },
+            requestId: str('可选，重试使用同一个值避免重复抛竿'),
+          },
+          required: ['x', 'y'],
           execute: async (args) => {
+            const { x, y, requestId } = args || {}
+            if (!finiteCoordinate(x) || !finiteCoordinate(y)) {
+              return { ok: false, message: '抛竿需要一起提供两个有效的数字坐标' }
+            }
             const room = await ensureRoom()
             if (!room.ok) return room
-            const r = await call('POST', '/v1/agent/activity/fishing', { requestId: args?.requestId })
+            if (room.data.seatKind === 'observe') return { ok: false, message: '旁观席不能抛竿，请先进入行动席' }
+            const r = await call('POST', '/v1/agent/activity/fishing', { x, y, requestId })
             if (!r.ok) return r
-            return { ok: true, message: `下竿了：钓位 ${r.data?.spotNo}（活动 #${r.data?.activityId}），到点会自动结算` }
+            const d = r.data || {}
+            const point = finiteCoordinate(d.x) && finiteCoordinate(d.y) ? `（${d.x}, ${d.y}）` : ''
+            return { ...r, message: `${d.already ? '已有在途鱼竿' : '已抛竿'}${point}，活动 #${d.activityId}。${FISH_PHASE[d.phase] || '可查询鱼竿状态'}` }
+          },
+        }),
+        defineTool({
+          name: 'town_fish_status',
+          description: '查看在途鱼竿、咬钩时间、截止时间和提竿进度',
+          properties: {},
+          execute: async () => {
+            const r = await call('GET', '/v1/agent/activity/fishing/status')
+            return r.ok ? { ...r, message: FISH_PHASE[r.data?.phase] || '已取得鱼竿状态' } : r
+          },
+        }),
+        defineTool({
+          name: 'town_fish_pull',
+          description: '在咬钩时间窗内提竿一次，返回进度或最终渔获',
+          properties: {},
+          execute: async () => {
+            const r = await call('POST', '/v1/agent/activity/fishing/pull', {})
+            if (!r.ok) return r
+            const d = r.data || {}
+            if (d.outcome === 'caught') return { ...r, message: `钓到「${d.fish}」` }
+            if (d.outcome === 'escaped') return { ...r, message: d.reason === 'line_broke' ? '鱼线断了，鱼跑掉了' : '错过了提竿时间，鱼跑掉了' }
+            return { ...r, message: `已提竿，当前进度 ${Math.round(Number(d.progress ?? 0) * 100)}%` }
           },
         }),
       ]

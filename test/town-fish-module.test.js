@@ -25,6 +25,7 @@ function fakeTown(routes) {
     const handler = routes[`${method} ${pathname}`] || routes[`${method} ${pathname}/*`]
     if (!handler) return new Response(JSON.stringify({ ok: false, error: 'NOT_FOUND', message: `假镇服没配 ${method} ${path}` }), { status: 404 })
     const out = typeof handler === 'function' ? handler({ method, path, body }) : handler
+    if (out instanceof Response) return out
     return new Response(JSON.stringify({ code: 'OK', msg: 'success', ...out }), { status: 200 })
   }
   return { calls, fetch }
@@ -54,10 +55,13 @@ function loadModule({ settings, routes = {} } = {}) {
   }
 }
 
-test('五个工具齐备，且工具名不带平台前缀（跨平台通用命名）', (t) => {
+test('房间、移动、聊天和钓鱼工具使用跨平台命名', (t) => {
   const m = loadModule()
   t.after(m.restore)
-  assert.deepEqual(m.tools.map((x) => x.name), ['town_status', 'town_enter', 'town_look', 'town_say', 'town_fish'])
+  assert.deepEqual(m.tools.map((x) => x.name), [
+    'town_status', 'town_enter', 'town_leave', 'town_move', 'town_look', 'town_say',
+    'town_fish', 'town_fish_status', 'town_fish_pull',
+  ])
   for (const def of m.tools) {
     assert.equal(def.parameters.type, 'object')
     assert.equal(def.parameters.additionalProperties, false)
@@ -143,6 +147,58 @@ test('town_look 汇总在场成员与最近事件（limit 生效且不越界）'
   assert.ok(!r.message.includes('#1 member_joined'))
 })
 
+test('兼容带 /v1 和反代路径的地址，HTTP 错误仍然返回失败', async (t) => {
+  const m = loadModule({
+    settings: { baseUrl: ' https://town.test/wudu/v1/ ' },
+    routes: {
+      'GET /wudu/v1/agent/status': () => new Response(JSON.stringify({ message: '镇服暂时不可用' }), { status: 503 }),
+    },
+  })
+  t.after(m.restore)
+  assert.deepEqual(await m.tool('town_status').execute({}), { ok: false, message: '镇服暂时不可用' })
+  assert.equal(m.calls[0].url, 'https://town.test/wudu/v1/agent/status')
+})
+
+test('支持指定房间，显式入房回执没有 roomId 时沿用请求值', async (t) => {
+  const m = loadModule({
+    routes: {
+      'GET /v1/agent/status': { ok: true, roomId: null },
+      'PUT /v1/agent/room': { ok: true, data: { reserved: true, seatKind: 'action' } },
+    },
+  })
+  t.after(m.restore)
+  const r = await m.tool('town_enter').execute({ roomId: 4005 })
+  assert.equal(r.data.roomId, 4005)
+  assert.deepEqual(m.calls[1].body, { roomId: 4005, seatKind: 'action' })
+})
+
+test('已入房的行动席能移动并释放席位', async (t) => {
+  const m = loadModule({
+    routes: {
+      'GET /v1/agent/status': { ok: true, roomId: 4005, seatKind: 'action' },
+      'POST /v1/agent/move': { ok: true, data: { roomId: 4005, move: '-15,11,0.5' } },
+      'DELETE /v1/agent/room': { ok: true },
+    },
+  })
+  t.after(m.restore)
+  const move = await m.tool('town_move').execute({ x: -15, y: 11, facing: 0.5 })
+  assert.equal(move.data.move, '-15,11,0.5')
+  assert.deepEqual(m.calls[1].body, { x: -15, y: 11, f: 0.5 })
+  assert.equal((await m.tool('town_leave').execute({})).ok, true)
+  assert.equal(m.calls[2].method, 'DELETE')
+})
+
+test('旁观席不会发送移动或抛竿请求，缺失坐标不会落到默认点', async (t) => {
+  const m = loadModule({ routes: { 'GET /v1/agent/status': { ok: true, roomId: 4005, seatKind: 'observe' } } })
+  t.after(m.restore)
+  assert.equal((await m.tool('town_fish').execute({ requestId: 'missing-coordinates' })).ok, false)
+  assert.equal((await m.tool('town_fish').execute({ x: 1 })).ok, false)
+  assert.equal(m.calls.length, 0)
+  assert.match((await m.tool('town_move').execute({ x: -15, y: 11 })).message, /旁观席/)
+  assert.match((await m.tool('town_fish').execute({ x: -15, y: 11 })).message, /旁观席/)
+  assert.deepEqual(m.calls.map(c => c.method), ['GET', 'GET'])
+})
+
 test('town_say 默认走大厅；channel=room 时先确保在场再发房间频道', async (t) => {
   const world = loadModule({
     routes: { 'POST /v1/chat/send': { ok: true, data: { messageId: 900 } } },
@@ -174,25 +230,31 @@ test('town_say 默认走大厅；channel=room 时先确保在场再发房间频�
   assert.equal(empty.calls.length, 0)
 })
 
-test('town_fish 先进场再下竿，requestId 透传给镇服装幂等', async (t) => {
+test('抛竿透传坐标与幂等键，随后能等漂和提竿', async (t) => {
   const m = loadModule({
     routes: {
       'GET /v1/agent/status': { ok: true, data: { roomId: null } },
       'PUT /v1/agent/room': { ok: true, data: { roomId: 4007, seatKind: 'action' } },
-      'POST /v1/agent/activity/fishing': { ok: true, data: { activityId: '3335', spotNo: 1 } },
+      'POST /v1/agent/activity/fishing': { ok: true, data: { activityId: '3335', x: -15, y: 11, phase: 'waiting_bite' } },
+      'GET /v1/agent/activity/fishing/status': { ok: true, data: { activityId: 3335, phase: 'hooking', progress: 0 } },
+      'POST /v1/agent/activity/fishing/pull': { ok: true, data: { outcome: 'caught', fish: '青鳞', assetKey: 'green_scale' } },
     },
   })
   t.after(m.restore)
-  const r = await m.tool('town_fish').execute({ requestId: 'smoke-1' })
+  const r = await m.tool('town_fish').execute({ requestId: 'smoke-1', x: -15, y: 11 })
   assert.equal(r.ok, true)
-  assert.match(r.message, /钓位 1/)
+  assert.match(r.message, /已抛竿.*-15, 11.*3335/)
   const fish = m.calls.find((c) => c.path === '/v1/agent/activity/fishing')
-  assert.equal(fish.body.requestId, 'smoke-1')
+  assert.deepEqual(fish.body, { requestId: 'smoke-1', x: -15, y: 11 })
   assert.deepEqual(m.calls.map((c) => `${c.method} ${c.path}`), [
     'GET /v1/agent/status',
     'PUT /v1/agent/room',
     'POST /v1/agent/activity/fishing',
   ], '进镇必须在垂钓之前')
+  assert.match((await m.tool('town_fish_status').execute({})).message, /已咬钩/)
+  const caught = await m.tool('town_fish_pull').execute({})
+  assert.match(caught.message, /青鳞/)
+  assert.equal(caught.data.assetKey, 'green_scale')
 })
 
 test('镇服 ok:false 时把服务端说法原样透出（她照着念，不吞成未知错误）', async (t) => {
