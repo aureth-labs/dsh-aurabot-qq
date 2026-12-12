@@ -243,3 +243,28 @@ test('心情历史路由的数据源仍在 state 里（面板改从 /mood/histor
   // /state 侧会剥掉 history（e2e 锁着），所以面板必须走 /mood/history —— 见 client 的 Mood 组件
   assert.ok(s.history.length >= 1)
 })
+
+test('主动搭话心情理由：常见意图完整保留，超长按码点安全截断并闭合引号括号', async () => {
+  const { formatProactiveMoodReason } = await import('../src/purpose/module.js')
+  const typical = '突然想起「QQ 2661168581 的今天吃白米饭」，想跟主人提一句'
+  assert.equal(formatProactiveMoodReason(typical), `主动搭话：${typical}`)
+
+  const longQuote = '突然想起「' + '很长的一段回忆内容'.repeat(8) + '」，想跟主人提一句'
+  const cutQuote = formatProactiveMoodReason(longQuote)
+  assert.ok(cutQuote.startsWith('主动搭话：突然想起「'))
+  assert.ok(cutQuote.endsWith('…」'), cutQuote)
+  assert.equal((cutQuote.match(/「/g) || []).length, (cutQuote.match(/」/g) || []).length)
+
+  const nested = '想聊聊（当时看到「' + '一长串好玩的事情描述'.repeat(8) + '」）'
+  const cutNested = formatProactiveMoodReason(nested)
+  assert.ok(cutNested.endsWith('…」）'), cutNested)
+
+  const withEmoji = '今天突然想发条消息给你看看：' + '🐟'.repeat(40)
+  const cutEmoji = formatProactiveMoodReason(withEmoji)
+  assert.ok(cutEmoji.endsWith('…'), cutEmoji)
+  assert.equal(cutEmoji.isWellFormed(), true, '截断后不能劈开代理对')
+
+  assert.equal(formatProactiveMoodReason(''), '主动搭话')
+  assert.equal(formatProactiveMoodReason('   \n  '), '主动搭话')
+  assert.equal(formatProactiveMoodReason(undefined), '主动搭话')
+})
