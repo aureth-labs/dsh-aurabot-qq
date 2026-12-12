@@ -169,6 +169,48 @@ export function selfEchoEntry(msg, { sentIds, now = Date.now() } = {}) {
   }
 }
 
+/**
+ * 把她自己刚发到群里的消息按真实发送顺序记进群聊上下文，避免生成耗时期间被群友插话后，
+ * 下一轮「之前在聊」漏掉她自己的发言导致时间线错位（如误把紧跟她后面的反应当成说别人）。
+ */
+export function botSentGroupEntry(message, { botQQ = '', messageId = '', chatId = '', now = Date.now(), hasUnfed = false } = {}) {
+  const segs = Array.isArray(message) ? message : []
+  const said = segs
+    .map((s) => {
+      const type = s && s.type
+      if (type === 'text') return String(s.data?.text || '')
+      if (type === 'image') return '[图片]'
+      if (type === 'file') return '[文件]'
+      if (type === 'record') return '[语音]'
+      return ''
+    })
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!said) return null
+  const rep = segs.find((s) => s && s.type === 'reply' && s.data?.id !== undefined)
+  return {
+    ...(chatId ? { chatId: String(chatId) } : {}),
+    t: now,
+    uid: String(botQQ || ''),
+    nick: '你',
+    text: said.slice(0, 500),
+    at: false,
+    mid: String(messageId || ''),
+    direct: false,
+    replyId: rep ? String(rep.data.id) : '',
+    images: [],
+    stickers: [],
+    voicePromise: null,
+    voiceText: '',
+    self: true,
+    // 如果发送瞬间缓冲里已经有未喂给她的群友插话，则跟随它们保持 fed=false，确保下一轮按真实发送顺序展示；
+    // 否则直接记为 fed=true，下一轮只出现在「之前在聊」末尾，不污染「刚才新说的」。
+    fed: !hasUnfed,
+  }
+}
+
 export function looksLikeSystemCard(text) {
   const s = String(text || '')
   if (s.length < 40) return false
@@ -3655,6 +3697,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         }
         recordDeliveryTypes(chatId, message, Boolean(sent?.queued))
         if (!sent?.queued) {
+          if (tgt.kind === 'group' && !sensitive) {
+            rememberGroupBotSent(normSegId || chatId, message, sent?.messageId ?? '')
+          }
           bump('sent')
           if (outputScope.getStore()?.chatId === chatId) outputScope.getStore().sent++
         }
@@ -3690,6 +3735,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         addSentId(normSegId || chatId, r.message_id)
         const { parts: sentParts } = segmentsToGatewayParts(message)
         rememberRecentMessage({ chatId: normSegId || chatId, messageId: r.message_id, at: Date.now(), sender: { account: selfAccountFor(normSegId || chatId), isBot: true }, parts: sentParts })
+      }
+      if (tgt.kind === 'group' && !sensitive) {
+        rememberGroupBotSent(normSegId || chatId, message, r?.message_id ?? '')
       }
       bump('sent')
       recordDeliveryTypes(chatId, message)
@@ -6171,6 +6219,24 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     groupBuf.set(groupKey, buf)
   }
 
+  function rememberGroupBotSent(targetChatId, message, messageId = '') {
+    const groupKey = groupContextKey(targetChatId)
+    if (!groupKey) return
+    const buf = groupBuf.get(groupKey) || []
+    const entry = botSentGroupEntry(message, {
+      botQQ: selfAccountFor(targetChatId),
+      messageId,
+      chatId: targetChatId,
+      now: Date.now(),
+      hasUnfed: buf.some((x) => !x.fed && !x.inputRejected && !x.systemCard),
+    })
+    if (!entry) return
+    if (entry.mid && entry.mid !== '0' && buf.some((row) => row.mid === entry.mid)) return
+    buf.push(entry)
+    while (buf.length > 40) buf.shift()
+    groupBuf.set(groupKey, buf)
+  }
+
   /** 网关记录 QQ 本号在群里的发言，仅补群上下文。 */
   function onGatewaySelfSent(ev) {
     if (disposed || getConfig().enabled === false || ev?.platform !== defaultPlatform() || ev.chat?.kind !== 'group') return
@@ -6855,9 +6921,13 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     }
     // 新消息带编号，她想专门回某一条时可以引用；编号 → QQ 消息 ID 记下来，发的时候换成引用
     const refs = {}
-    const numbered = fresh.map((x, i) => {
-      if (x.mid && x.mid !== '0') refs[i + 1 + refOffset] = { mid: x.mid, uid: x.uid, direct: Boolean(x.direct) }
-      return `[${i + 1 + refOffset}] ${line(x)}`
+    let refNo = 0
+    const numbered = fresh.map((x) => {
+      // 本号自己刚发的话只用来对齐时间线（#733），不是这一轮的请求：不编号、不记 refs，标成背景
+      if (x.self) return line({ ...x, backgroundOnly: true })
+      refNo += 1
+      if (x.mid && x.mid !== '0') refs[refNo + refOffset] = { mid: x.mid, uid: x.uid, direct: Boolean(x.direct) }
+      return `[${refNo + refOffset}] ${line(x)}`
     })
     groupRefs.set(groupKey, refs)
     const query = fresh.filter((x) => !x.self && !x.backgroundOnly).map((x) => x.text).filter(Boolean).join('\n')
