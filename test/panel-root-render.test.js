@@ -1569,7 +1569,7 @@ test('旧浏览器和外置工具的页签记忆迁到更多设置', t => {
   }
 })
 
-test('更多设置按顺序显示四个入口，工作区路径和浏览器开关走面板统一保存', async t => {
+test('更多设置按顺序显示五个入口，浮岛小镇卡片可填写', async t => {
   const { p, finishDetails } = await panelWithPendingDetails()
   const page = loadPanel()
   t.after(() => { p.React.unmount(); page.React.unmount() })
@@ -1585,13 +1585,17 @@ test('更多设置按顺序显示四个入口，工作区路径和浏览器开�
   const view = renderPage()
   const content = text(view)
   let previous = -1
-  for (const label of ['Aurabot 会话放在哪', '使用 DSH 侧边浏览器', '远端桌宠直连（可选）', '外置工具']) {
+  for (const label of ['Aurabot 会话放在哪', '使用 DSH 侧边浏览器', '远端桌宠直连（可选）', '浮岛小镇（鱼）', '外置工具']) {
     const heading = findMatchingNode(view, n => n.type === 'h3' && text(n) === label)
     assert.ok(heading, label + '卡片应显示')
     const index = content.indexOf(label)
     assert.ok(index > previous, label + '卡片顺序不正确')
     previous = index
   }
+  const townBase = findMatchingNode(view, n => n.type === 'input' && n.props.name === 'ext.town-fish.baseUrl')
+  const townToken = findMatchingNode(view, n => n.type === 'input' && n.props.type === 'password')
+  assert.ok(townBase, '浮岛小镇卡片应有镇服地址输入框')
+  assert.ok(townToken, '浮岛小镇卡片应有角色令牌输入框')
   await flush()
   assert.ok(page.calls.some(call => call.url.endsWith('/tools')), '外置工具应读取检测结果')
 

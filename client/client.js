@@ -12923,7 +12923,47 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h(SessionWorkspace, { st, draft, setDraft, toast, reload }),
         h(Browser, { draft, setDraft }),
         h(RemotePetConnection, { st, toast, reload }),
+        h(TownFishSettings, { st, draft, setDraft }),
         h(Tools, { toast }),
+      )
+    }
+
+    /**
+     * 浮岛小镇（鱼）：内置模块的配置卡。
+     *
+     * 模块本身只声明了 settings，没有 panel；按现有面板规则，内置模块不会再自动生成
+     * 一个独立页。这里把它挂在「系统 → 更多设置」，避免有参数却无处填写。
+     */
+    function TownFishSettings({ st, draft, setDraft }) {
+      const f = useField(draft, setDraft)
+      const saved = (st.config && st.config.ext && st.config.ext['town-fish']) || {}
+      const editing = (draft.ext && draft.ext['town-fish']) || {}
+      const enabled = editing.enabled !== undefined ? editing.enabled !== false : saved.enabled !== false
+      const seatKind = editing.seatKind || saved.seatKind || 'action'
+      const mod = (st.modules || []).find((m) => m && m.id === 'town-fish')
+      return h(Card, {
+        title: '浮岛小镇（鱼）',
+        desc: '把一只浮岛小镇角色接进来，让她在聊天里进镇、说话、垂钓。需要先在镇服生成接入材料，把下面的地址和角色令牌填进来。',
+      },
+        h(Row, { label: '启用', hint: '关掉后不再向她注册镇服工具' },
+          h(Switch, {
+            on: enabled,
+            onChange: (v) => setDraft(setPath(draft, 'ext.town-fish.enabled', v)),
+          })),
+        h(Row, { label: '镇服地址', hint: '例如 https://town.example.com；本地开发可填 http://127.0.0.1:2567' },
+          f.text('ext.town-fish.baseUrl', { size: 'wide', placeholder: 'https://town.example.com' })),
+        h(Row, { label: '角色令牌', hint: '镇服「生成接入材料」后 claim 得到的角色令牌；只保存在本机，不会回显原文' },
+          f.secret('ext.town-fish.credential', { size: 'wide', placeholder: editing.credentialSet || saved.credentialSet ? '已保存（不改就留空）' : '粘贴角色令牌' })),
+        h(Row, { label: '进房席别', hint: '行动席能说话/垂钓；旁观席只能看' },
+          h(Select, {
+            value: seatKind,
+            options: [
+              { value: 'action', label: '行动席（可说话/垂钓）' },
+              { value: 'observe', label: '旁观席（只看）' },
+            ],
+            onChange: (v) => setDraft(setPath(draft, 'ext.town-fish.seatKind', v)),
+          })),
+        mod && !mod.running ? h('div', { className: 'ab-note warn' }, '这个模块当前没有运行，填好保存后到「模块 → 已安装」确认它已启用。') : null,
       )
     }
 
@@ -14717,6 +14757,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (id.startsWith('ext:')) { const k = id.slice(4); return JSON.stringify((draft.ext || {})[k]) !== JSON.stringify((base.ext || {})[k]) }
         // 「聊天」页的旁听名单存于 memory，也需要显示未保存标记。
         if (id === 'group' && (JSON.stringify(draft.memory?.groupExtraction) !== JSON.stringify(base.memory?.groupExtraction) || JSON.stringify(draft.memory?.passiveGroups) !== JSON.stringify(base.memory?.passiveGroups) || JSON.stringify(draft.allow?.groups) !== JSON.stringify(base.allow?.groups))) return true
+        // 「更多设置」里的浮岛小镇模块设置（baseUrl / 角色令牌 / 席别）也走统一保存。
+        if (id === 'more-settings' && JSON.stringify((draft.ext || {})['town-fish']) !== JSON.stringify((base.ext || {})['town-fish'])) return true
         // 「生图」页也管着 dsh-image 模块的设置。
         if (id === 'imagegen' && JSON.stringify((draft.ext || {})['dsh-image']) !== JSON.stringify((base.ext || {})['dsh-image'])) return true
         return (TAB_KEYS[id] || []).some((k) => JSON.stringify(draft[k]) !== JSON.stringify(base[k]))
